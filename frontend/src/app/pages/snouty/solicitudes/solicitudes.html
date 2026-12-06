@@ -1,16 +1,11 @@
 <p-toast position="top-right"></p-toast>
 
-<div
-  class="page-container"
-  *ngIf="rolUsuario as rol; else denied"
->
+<div class="page-container" *ngIf="rolUsuario as rol; else denied">
 
   <!-- ENCABEZADO -->
 
   <div class="toolbar mb-3">
-
     <div>
-
       <h2 class="m-0">
         {{
           rol === 'ADMIN'
@@ -24,7 +19,6 @@
       <small *ngIf="rol === 'ADMIN'" class="hint">
         Consulta administrativa.
       </small>
-
     </div>
 
     <div class="actions-right">
@@ -49,25 +43,16 @@
       ></button>
 
     </div>
-
   </div>
 
   <!-- MENSAJES -->
 
-  <p
-    *ngIf="loadError"
-    class="error"
-    role="alert"
-  >
+  <p *ngIf="loadError" class="error" role="alert">
     {{ loadError }}
   </p>
 
   <p
-    *ngIf="
-      rol === 'ADOPTANTE' &&
-      loaded &&
-      !mascotas.length
-    "
+    *ngIf="rol === 'ADOPTANTE' && loaded && !mascotas.length"
     class="hint"
   >
     No hay mascotas disponibles para una nueva solicitud.
@@ -87,7 +72,6 @@
     >
 
       <ng-template pTemplate="header">
-
         <tr>
           <th>ID</th>
           <th>Mascota</th>
@@ -95,15 +79,11 @@
           <th>Correo tutor</th>
           <th>Estado</th>
           <th>Motivación</th>
-          <th *ngIf="rol === 'TUTOR'">
-            Acciones
-          </th>
+          <th *ngIf="rol === 'TUTOR'">Acciones</th>
         </tr>
-
       </ng-template>
 
       <ng-template pTemplate="body" let-row>
-
         <tr>
 
           <td>{{ row.id }}</td>
@@ -117,7 +97,6 @@
           <td>{{ row.estado }}</td>
 
           <td>
-
             {{
               row.motivacion
                 ? (row.motivacion | slice:0:40)
@@ -125,14 +104,10 @@
             }}
 
             <span
-              *ngIf="
-                row.motivacion &&
-                row.motivacion.length > 40
-              "
+              *ngIf="row.motivacion && row.motivacion.length > 40"
             >
               ...
             </span>
-
           </td>
 
           <td *ngIf="rol === 'TUTOR'">
@@ -148,30 +123,22 @@
             ></button>
 
           </td>
-
         </tr>
-
       </ng-template>
 
       <ng-template pTemplate="emptymessage">
-
         <tr>
-
           <td
             [attr.colspan]="rol === 'TUTOR' ? 7 : 6"
             class="text-center"
           >
-
             {{
               loadError
                 ? 'No se pudo consultar la lista.'
                 : 'No se encontraron solicitudes.'
             }}
-
           </td>
-
         </tr>
-
       </ng-template>
 
     </p-table>
@@ -208,9 +175,7 @@
       <!-- ENCABEZADO DEL FORMULARIO -->
 
       <div class="dialog-hero">
-
         <h3>
-
           <i
             class="pi pi-heart-fill mr-2"
             aria-hidden="true"
@@ -221,16 +186,12 @@
               ? 'Evaluar solicitud'
               : 'Solicitud de adopción'
           }}
-
         </h3>
-
       </div>
 
       <div class="dialog-body">
 
-        <!-- ======================================= -->
-        <!-- FORMULARIO DEL ADOPTANTE                 -->
-        <!-- ======================================= -->
+        <!-- FORMULARIO DEL ADOPTANTE -->
 
         <ng-container *ngIf="rol === 'ADOPTANTE'">
 
@@ -344,31 +305,23 @@
             >
 
               <div class="summary-row">
-
                 <b>Mascota:</b>
                 {{ mascotaResumen }}
-
               </div>
 
               <div class="summary-row">
-
                 <b>Correo:</b>
                 {{ correoUsuario }}
-
               </div>
 
               <div class="summary-row">
-
                 <b>Estado:</b>
                 PENDIENTE
-
               </div>
 
               <div class="summary-row">
-
                 <b>Motivación:</b>
                 {{ form.controls.motivacion.value }}
-
               </div>
 
             </div>
@@ -426,9 +379,7 @@
 
         </ng-container>
 
-        <!-- ======================================= -->
-        <!-- REVISIÓN DE SOLICITUD POR EL TUTOR      -->
-        <!-- ======================================= -->
+        <!-- REVISIÓN DE SOLICITUD POR EL TUTOR -->
 
         <ng-container *ngIf="selected as solicitud">
 
@@ -437,60 +388,41 @@
           <div class="summary-card mb-3">
 
             <h4 class="mt-0">
-
               <i
                 class="pi pi-file mr-2"
                 aria-hidden="true"
               ></i>
-
               Información de la solicitud
-
             </h4>
 
             <div class="summary-row">
-
               <b>Solicitud:</b>
               #{{ solicitud.id }}
-
             </div>
 
             <div class="summary-row">
-
               <b>Mascota:</b>
               {{ solicitud.mascota_nombre }}
-
             </div>
 
             <div class="summary-row">
-
               <b>Adoptante:</b>
               {{ solicitud.adoptante_email }}
-
             </div>
 
             <div class="summary-row">
-
               <b>Fecha:</b>
-
-              {{
-                solicitud.created_at
-                  | date:'dd/MM/yyyy HH:mm'
-              }}
-
+              {{ solicitud.created_at | date:'dd/MM/yyyy HH:mm' }}
             </div>
 
             <div class="summary-row">
-
               <b>Estado:</b>
               {{ solicitud.estado }}
-
             </div>
 
             <div class="summary-row">
-
               <b>Motivación:</b>
               {{ solicitud.motivacion || '-' }}
-
             </div>
 
           </div>
@@ -520,9 +452,7 @@
           >
 
             <p class="error" role="alert">
-
               {{ revisionError }}
-
             </p>
 
             <button
@@ -536,30 +466,23 @@
 
           </div>
 
-          <!-- ======================================= -->
-          <!-- PERFIL DEL ADOPTANTE                    -->
-          <!-- ======================================= -->
+          <!-- PERFIL DEL ADOPTANTE -->
 
           <ng-container *ngIf="revision as perfil">
 
             <div class="summary-card mb-3">
 
               <h4 class="mt-0">
-
                 <i
                   class="pi pi-user mr-2"
                   aria-hidden="true"
                 ></i>
-
                 Perfil del adoptante
-
               </h4>
 
-              <!-- FOTOGRAFÍA Y NOMBRE -->
+              <!-- FOTOGRAFÍA TEMPORAL Y NOMBRE -->
 
-              <div
-                class="flex align-items-center gap-3 mb-4"
-              >
+              <div class="flex align-items-center gap-3 mb-4">
 
                 <img
                   *ngIf="
@@ -602,16 +525,12 @@
                 <div>
 
                   <div class="text-xl font-semibold">
-
                     {{ perfil.nombres }}
                     {{ perfil.apellidos }}
-
                   </div>
 
                   <small class="text-color-secondary">
-
                     Adoptante registrado
-
                   </small>
 
                 </div>
@@ -623,91 +542,63 @@
               <div class="form-grid">
 
                 <div class="summary-row">
-
                   <b>Nombres:</b>
                   {{ perfil.nombres }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Apellidos:</b>
                   {{ perfil.apellidos }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Correo:</b>
                   {{ perfil.email }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Teléfono:</b>
                   {{ perfil.telefono || '-' }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Edad:</b>
-
-                  {{
-                    perfil.edad ?? 'No registrada'
-                  }}
-
+                  {{ perfil.edad ?? 'No registrada' }}
                 </div>
 
                 <div class="summary-row">
-
                   <b>Carnet de identidad:</b>
                   {{ perfil.ci || '-' }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Ocupación:</b>
                   {{ perfil.ocupacion || '-' }}
-
                 </div>
 
                 <div class="summary-row">
-
                   <b>Disponibilidad de patio:</b>
-
                   {{ perfil.tiene_patio ? 'Sí' : 'No' }}
-
                 </div>
 
                 <div
                   class="summary-row"
                   style="grid-column: 1 / -1;"
                 >
-
                   <b>Dirección del domicilio:</b>
-
                   {{ perfil.direccion || '-' }}
-
                 </div>
 
               </div>
 
-              <!-- =================================== -->
-              <!-- DOCUMENTACIÓN DEL ADOPTANTE         -->
-              <!-- =================================== -->
+              <!-- DOCUMENTACIÓN PRIVADA DEL ADOPTANTE -->
 
               <h4 class="mt-4">
-
                 <i
                   class="pi pi-folder-open mr-2"
                   aria-hidden="true"
                 ></i>
-
                 Documentación del adoptante
-
               </h4>
 
               <div
@@ -737,6 +628,7 @@
                       else sinDocumento
                     "
                     [href]="url"
+                    (click)="verificarDocumento($event, doc.url)"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="font-medium"
@@ -754,9 +646,7 @@
                   <ng-template #sinDocumento>
 
                     <span class="text-color-secondary">
-
                       No disponible
-
                     </span>
 
                   </ng-template>
@@ -767,26 +657,14 @@
 
               <small class="hint block mt-3">
 
-                Los documentos son privados y se
-                consultan mediante enlaces temporales.
+                Los documentos son privados. Sus enlaces temporales
+                se renuevan automáticamente mientras el perfil está abierto.
 
               </small>
 
-              <button
-                pButton
-                type="button"
-                label="Actualizar perfil y renovar enlaces"
-                icon="pi pi-refresh"
-                class="p-button-text mt-2"
-                [disabled]="revisionLoading || saving"
-                (click)="cargarRevision()"
-              ></button>
-
             </div>
 
-            <!-- =================================== -->
-            <!-- VALORACIONES DEL ADOPTANTE          -->
-            <!-- =================================== -->
+            <!-- VALORACIONES DEL ADOPTANTE -->
 
             <div class="summary-card mb-3">
 
@@ -816,9 +694,7 @@
                 ></i>
 
                 <div class="font-semibold">
-
                   Sin valoraciones previas
-
                 </div>
 
                 <small class="text-color-secondary">
@@ -833,9 +709,7 @@
 
               <!-- RESUMEN DE VALORACIONES -->
 
-              <ng-container
-                *ngIf="perfil.total_valoraciones > 0"
-              >
+              <ng-container *ngIf="perfil.total_valoraciones > 0">
 
                 <div
                   class="text-center py-3 mb-3"
@@ -847,16 +721,9 @@
 
                   <div class="text-4xl font-bold">
 
-                    {{
-                      perfil.promedio
-                        | number:'1.0-2'
-                    }}
+                    {{ perfil.promedio | number:'1.0-2' }}
 
-                    <span class="text-lg">
-
-                      /5
-
-                    </span>
+                    <span class="text-lg">/5</span>
 
                   </div>
 
@@ -879,21 +746,15 @@
                   </div>
 
                   <div class="text-color-secondary">
-
                     {{ perfil.total_valoraciones }}
                     valoraciones recibidas
-
                   </div>
 
                 </div>
 
                 <!-- HISTORIAL DE VALORACIONES -->
 
-                <h4>
-
-                  Historial de valoraciones
-
-                </h4>
+                <h4>Historial de valoraciones</h4>
 
                 <div
                   *ngFor="let v of perfil.valoraciones"
@@ -919,20 +780,13 @@
                       ></i>
 
                       <strong class="ml-2">
-
                         {{ v.puntuacion }}/5
-
                       </strong>
 
                     </div>
 
                     <small class="text-color-secondary">
-
-                      {{
-                        v.creado_en
-                          | date:'dd/MM/yyyy'
-                      }}
-
+                      {{ v.creado_en | date:'dd/MM/yyyy' }}
                     </small>
 
                   </div>
@@ -944,9 +798,7 @@
                       overflow-wrap: anywhere;
                     "
                   >
-
                     {{ v.comentario || 'Sin comentario' }}
-
                   </div>
 
                 </div>
@@ -966,9 +818,7 @@
 
           </ng-container>
 
-          <!-- ======================================= -->
-          <!-- DECISIÓN DEL TUTOR                      -->
-          <!-- ======================================= -->
+          <!-- DECISIÓN DEL TUTOR -->
 
           <div class="summary-card">
 
@@ -995,9 +845,7 @@
             <div class="field">
 
               <label for="estadoSolicitud">
-
                 Decisión *
-
               </label>
 
               <p-select
@@ -1012,15 +860,10 @@
               ></p-select>
 
               <small
-                *ngIf="
-                  decision.touched &&
-                  decision.invalid
-                "
+                *ngIf="decision.touched && decision.invalid"
                 class="error"
               >
-
                 Selecciona aprobar o rechazar.
-
               </small>
 
               <small class="hint">

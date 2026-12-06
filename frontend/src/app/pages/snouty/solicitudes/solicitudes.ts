@@ -4,7 +4,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { Observable, defer, finalize, forkJoin, map, of, switchMap } from 'rxjs';
+import { Observable, Subscription, defer, finalize, forkJoin, map, of, switchMap, timer } from 'rxjs';
 import { TableModule } from 'primeng/table';
 import { ButtonModule } from 'primeng/button';
 import { DialogModule } from 'primeng/dialog';
@@ -81,6 +81,9 @@ export class SnoutySolicitudesAdopcionPage implements OnInit {
   revisionLoading = false;
   revisionError = '';
   private revisionGeneration = 0;
+  private revisionTimer?: Subscription;
+  private revisionRequest?: Subscription;
+  private revisionSession = -1;
   dialogVisible = false;
   loading = false;
   saving = false;
@@ -189,42 +192,90 @@ export class SnoutySolicitudesAdopcionPage implements OnInit {
     this.selected = this.solicitudes.find(s => s.id === row.id) ?? null;
     if (!this.selected) return;
     this.decision.reset(); this.dialogVisible = true;
+    this.revisionSession = this.auth.getSessionGeneration();
     this.cargarRevision();
+  }
+  private revisionActiva(): boolean {
+    return this.dialogVisible && !!this.selected && this.rolUsuario === 'TUTOR' &&
+      this.auth.getSessionGeneration() === this.revisionSession;
+  }
+  private detenerRenovacion(): void {
+    this.revisionTimer?.unsubscribe();
+    this.revisionTimer = undefined;
+    this.revisionRequest?.unsubscribe();
+    this.revisionRequest = undefined;
+  }
+  private programarRenovacion(ms = 240000): void {
+    this.revisionTimer?.unsubscribe();
+    if (!this.revisionActiva()) return;
+    this.revisionTimer = timer(ms).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
+      if (!this.revisionActiva()) { this.revision = null; return; }
+      if (this.saving || this.revisionLoading) { this.programarRenovacion(5000); return; }
+      this.cargarRevision();
+    });
   }
   cargarRevision(): void {
     const row = this.selected;
-    if (!row || this.rolUsuario !== 'TUTOR' || !this.dialogVisible || this.revisionLoading || this.saving) return;
+    if (!row || !this.revisionActiva() || this.revisionLoading || this.saving) return;
+    this.revisionTimer?.unsubscribe();
     const generation = ++this.revisionGeneration;
-    this.revision = null; this.revisionError = ''; this.revisionLoading = true;
-    this.http.get<SolicitudDetalleApi>(`${this.baseSolicitudes}${row.id}/`).pipe(
+    this.revisionError = ''; this.revisionLoading = true;
+    this.revisionRequest = this.http.get<SolicitudDetalleApi>(`${this.baseSolicitudes}${row.id}/`).pipe(
       takeUntilDestroyed(this.destroyRef),
       finalize(() => { if (generation === this.revisionGeneration) this.revisionLoading = false; })
     ).subscribe({
       next: detail => {
-        if (generation !== this.revisionGeneration || this.selected?.id !== row.id || this.rolUsuario !== 'TUTOR') return;
+        if (generation !== this.revisionGeneration || !this.revisionActiva() || this.selected?.id !== row.id) return;
         if (detail.id !== row.id || detail.perfil_adoptante !== row.perfil_adoptante || !detail.revision_adoptante) {
+          this.revision = null;
           this.revisionError = 'No se recibieron los datos autorizados del adoptante.'; return;
         }
         if (detail.estado !== 'PENDIENTE') {
+          this.revision = null;
           this.revisionError = 'La solicitud ya fue resuelta. Cierra y actualiza la lista.'; return;
         }
         this.selected = detail;
         this.revision = detail.revision_adoptante;
+        this.programarRenovacion();
       },
-      error: error => { if (generation === this.revisionGeneration) this.revisionError = this.errorText(error); }
+      error: error => {
+        if (generation !== this.revisionGeneration) return;
+        this.revision = null;
+        this.revisionError = this.errorText(error);
+        if (error instanceof HttpErrorResponse && (error.status === 0 || error.status >= 500 || error.status === 429)) {
+          this.programarRenovacion(30000);
+        }
+      }
     });
   }
   enlaceSeguro(value: string | null): string | null {
-    if (!value) return null;
+    if (!value || !this.revisionActiva()) return null;
     try {
       const url = new URL(value);
-      return url.protocol === 'https:' && !url.username && !url.password &&
-        /^(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/i.test(url.hostname) ? url.href : null;
+      if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+        !/^(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/i.test(url.hostname)) return null;
+      const q = url.searchParams;
+      let expiry = 0;
+      if (q.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256' && q.get('X-Amz-Signature') && q.get('X-Amz-Credential')) {
+        const date = q.get('X-Amz-Date') ?? '';
+        const seconds = Number(q.get('X-Amz-Expires'));
+        if (!/^\d{8}T\d{6}Z$/.test(date) || !Number.isFinite(seconds) || seconds <= 0) return null;
+        expiry = Date.parse(`${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}T${date.slice(9,11)}:${date.slice(11,13)}:${date.slice(13,15)}Z`) + seconds * 1000;
+      } else if (q.get('AWSAccessKeyId') && q.get('Signature')) {
+        expiry = Number(q.get('Expires')) * 1000;
+      }
+      return Number.isFinite(expiry) && expiry > Date.now() + 5000 ? value : null;
     } catch { return null; }
+  }
+  verificarDocumento(event: MouseEvent, value: string | null): void {
+    if (this.enlaceSeguro(value)) return;
+    event.preventDefault();
+    this.cargarRevision();
+    this.toast('warn', 'Renovando el enlace. Vuelve a abrir el documento cuando esté disponible.');
   }
   closeDialog(): void {
     if (this.saving) return;
-    this.revisionGeneration++; this.revision = null; this.revisionLoading = false; this.revisionError = '';
+    this.revisionGeneration++; this.detenerRenovacion(); this.revisionSession = -1; this.revision = null; this.revisionLoading = false; this.revisionError = '';
     this.dialogVisible = false; this.selected = null; this.activeStep = 0;
     this.form.reset(); this.decision.reset();
   }
