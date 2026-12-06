@@ -1,208 +1,639 @@
 <p-toast></p-toast>
 
-<!-- TODO el bloque exportable -->
-<div #pdfArea>
-  <!-- Header -->
+<!-- CONTROL DE ACCESO -->
+
+<div *ngIf="!isAdmin" class="card">
+  <div class="report-error" role="alert">
+    <i class="pi pi-lock mr-2"></i>
+    Este módulo está reservado exclusivamente
+    para administradores.
+  </div>
+</div>
+
+<ng-container *ngIf="isAdmin">
+
+  <!-- ENCABEZADO PRINCIPAL -->
+
   <div class="card mb-4">
-    <div class="flex flex-column md:flex-row md:justify-content-between md:align-items-center gap-3">
+
+    <div class="report-header">
+
       <div>
-        <div class="text-4xl font-semibold">Reportes (ADMIN)</div>
-        <div class="text-color-secondary mt-1">Gráficos estadísticos + exportación a PDF</div>
+
+        <div class="text-4xl font-semibold">
+          Reportes estadísticos
+        </div>
+
+        <div class="text-color-secondary mt-1">
+          Sistema de adopción responsable SNOUTY
+        </div>
+
+        <small
+          *ngIf="fechaActualizacion"
+          class="text-color-secondary"
+        >
+          Última actualización:
+          {{
+            fechaActualizacion
+              | date:'dd/MM/yyyy HH:mm:ss'
+          }}
+        </small>
+
       </div>
 
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
+
         <button
           pButton
           type="button"
           icon="pi pi-refresh"
           label="Actualizar"
-          class="p-button-outlined"
+          [outlined]="true"
           (click)="refresh()"
-          [disabled]="loading"
+          [loading]="loading"
+          [disabled]="busy"
         ></button>
 
         <button
           pButton
           type="button"
           icon="pi pi-file-pdf"
-          label="Exportar PDF"
-          class="p-button-danger"
+          label="Reporte general PDF"
+          severity="danger"
           (click)="exportPdf()"
-          [disabled]="loading"
+          [loading]="exporting"
+          [disabled]="busy || !loaded"
         ></button>
+
       </div>
+
     </div>
+
   </div>
 
-  <!-- GRID estilo Sakai -->
-  <div class="grid grid-cols-12 gap-8">
-    <!-- KPI Cards (arriba) -->
-    <div class="col-span-12 md:col-span-6 xl:col-span-3">
-      <div class="card mb-0">
-        <div class="flex justify-content-between mb-3">
-          <div>
-            <div class="text-color-secondary font-medium mb-1">Mascotas disponibles (Top)</div>
-            <div class="text-3xl font-semibold">{{ kpiTopRazas }}</div>
-          </div>
-          <div class="flex align-items-center justify-content-center border-round" style="width:2.5rem;height:2.5rem">
-            <i class="pi pi-heart text-xl"></i>
-          </div>
-        </div>
-        <span class="text-color-secondary">Top razas / disponibles</span>
-      </div>
+  <!-- INDICADOR DE CARGA -->
+
+  <div
+    *ngIf="loading"
+    class="card"
+    role="status"
+  >
+
+    <div class="font-medium mb-3">
+      Consultando registros del sistema...
     </div>
 
-    <div class="col-span-12 md:col-span-6 xl:col-span-3">
-      <div class="card mb-0">
-        <div class="flex justify-content-between mb-3">
-          <div>
-            <div class="text-color-secondary font-medium mb-1">Solicitudes (total)</div>
-            <div class="text-3xl font-semibold">{{ kpiSolicitudesTotal }}</div>
-          </div>
-          <div class="flex align-items-center justify-content-center border-round" style="width:2.5rem;height:2.5rem">
-            <i class="pi pi-inbox text-xl"></i>
-          </div>
-        </div>
-        <span class="text-color-secondary">Aprob/Rech/Pend</span>
-      </div>
+    <p-progressBar
+      mode="indeterminate"
+      [style]="{ height: '6px' }"
+    ></p-progressBar>
+
+    <div class="text-color-secondary mt-3">
+      Obteniendo mascotas, especies, razas,
+      solicitudes de adopción, seguimientos y evidencias.
     </div>
 
-    <div class="col-span-12 md:col-span-6 xl:col-span-3">
-      <div class="card mb-0">
-        <div class="flex justify-content-between mb-3">
-          <div>
-            <div class="text-color-secondary font-medium mb-1">Tasa de aprobación</div>
-            <div class="text-3xl font-semibold">{{ kpiAprobacionProm }}%</div>
-          </div>
-          <div class="flex align-items-center justify-content-center border-round" style="width:2.5rem;height:2.5rem">
-            <i class="pi pi-chart-bar text-xl"></i>
-          </div>
-        </div>
-        <span class="text-color-secondary">Sobre total solicitudes</span>
+  </div>
+
+  <!-- MENSAJE DE ERROR -->
+
+  <div
+    *ngIf="loadError && !loading"
+    class="card"
+  >
+
+    <div class="report-error" role="alert">
+
+      <div class="flex align-items-center gap-2">
+
+        <i
+          class="pi pi-exclamation-circle"
+          aria-hidden="true"
+        ></i>
+
+        <strong>
+          No se pudieron generar los reportes
+        </strong>
+
       </div>
+
+      <p class="mt-2 mb-0">
+        {{ loadError }}
+      </p>
+
     </div>
 
-    <div class="col-span-12 md:col-span-6 xl:col-span-3">
-      <div class="card mb-0">
-        <div class="flex justify-content-between mb-3">
-          <div>
-            <div class="text-color-secondary font-medium mb-1">Seguimientos</div>
-            <div class="text-3xl font-semibold">{{ kpiSeguimiento }}</div>
-          </div>
-          <div class="flex align-items-center justify-content-center border-round" style="width:2.5rem;height:2.5rem">
-            <i class="pi pi-check-circle text-xl"></i>
-          </div>
-        </div>
-        <span class="text-color-secondary">Al día / total (con frecuencia)</span>
-      </div>
-    </div>
+    <button
+      pButton
+      type="button"
+      icon="pi pi-refresh"
+      label="Reintentar"
+      class="mt-3"
+      (click)="refresh()"
+      [disabled]="busy"
+    ></button>
 
-    <!-- Col izquierda -->
-    <div class="col-span-12 xl:col-span-6">
-      <!-- Top razas (lista + barra como best selling) -->
-      <div class="card">
-        <div class="flex justify-content-between align-items-center mb-3">
-          <div class="text-xl font-semibold">Mascotas disponibles (Top razas)</div>
-          <i class="pi pi-ellipsis-v text-color-secondary"></i>
-        </div>
+  </div>
 
-        <ng-container *ngIf="topRazas.length; else noTop">
-          <div *ngFor="let r of topRazas" class="mb-4">
-            <div class="flex justify-content-between align-items-center">
-              <div>
-                <div class="font-medium">{{ r.raza__nombre || 'Sin raza' }}</div>
-                <div class="text-color-secondary text-sm">{{ r.especie__nombre }}</div>
+  <!-- REPORTES GENERADOS -->
+
+  <ng-container *ngIf="loaded && !loading">
+
+    <!-- INDICADORES PRINCIPALES -->
+
+    <div class="grid grid-cols-12 gap-8 mb-4">
+
+      <div
+        *ngFor="let kpi of indicadores"
+        class="col-span-12 sm:col-span-6 xl:col-span-3"
+      >
+
+        <div class="card report-card">
+
+          <div
+            class="
+              flex
+              justify-content-between
+              align-items-start
+              gap-3
+              mb-3
+            "
+          >
+
+            <div>
+
+              <div
+                class="
+                  text-color-secondary
+                  font-medium
+                  mb-2
+                "
+              >
+                {{ kpi.titulo }}
               </div>
-              <div class="font-medium">{{ percentTop(r) }}%</div>
+
+              <div class="kpi-value">
+                {{ kpi.valor | number:'1.0-0' }}
+              </div>
+
             </div>
 
-            <p-progressBar [value]="percentTop(r)" [showValue]="true" styleClass="mt-2"></p-progressBar>
+            <div
+              class="kpi-icon"
+              [style.background]="kpi.color + '20'"
+              [style.color]="kpi.color"
+            >
+
+              <i
+                [class]="'pi ' + kpi.icono + ' text-xl'"
+                aria-hidden="true"
+              ></i>
+
+            </div>
+
           </div>
-        </ng-container>
 
-        <ng-template #noTop>
-          <div class="text-color-secondary">Sin datos.</div>
-        </ng-template>
-      </div>
+          <span class="text-color-secondary text-sm">
+            {{ kpi.descripcion }}
+          </span>
 
-      <!-- Cumplimiento -->
-      <div class="card">
-        <div class="flex justify-content-between align-items-center mb-3">
-          <div class="text-xl font-semibold">Cumplimiento (seguimientos)</div>
-          <i class="pi pi-ellipsis-v text-color-secondary"></i>
         </div>
 
-        <div style="height: 320px;">
-          <p-chart type="bar" [data]="chartCumplimiento" [options]="chartOptionsBar"></p-chart>
-        </div>
       </div>
+
     </div>
 
-    <!-- Col derecha -->
-    <div class="col-span-12 xl:col-span-6">
-      <!-- Top razas barras -->
-      <div class="card">
-        <div class="flex justify-content-between align-items-center mb-3">
-          <div class="text-xl font-semibold">Top razas (barras)</div>
-          <i class="pi pi-ellipsis-v text-color-secondary"></i>
+    <!-- REPORTES ESTADÍSTICOS INDIVIDUALES -->
+
+    <div class="grid grid-cols-12 gap-8">
+
+      <div
+        *ngFor="let reporte of reportes"
+        class="col-span-12 xl:col-span-6"
+      >
+
+        <div class="card report-card">
+
+          <!-- ENCABEZADO DEL REPORTE -->
+
+          <div class="report-header mb-3">
+
+            <div>
+
+              <div class="report-title">
+                {{ reporte.titulo }}
+              </div>
+
+              <div class="report-subtitle">
+                {{ reporte.descripcion }}
+              </div>
+
+            </div>
+
+            <button
+              pButton
+              type="button"
+              icon="pi pi-file-pdf"
+              label="Descargar PDF"
+              severity="danger"
+              [outlined]="true"
+              (click)="exportPdf(reporte.id)"
+              [disabled]="busy || !loaded"
+            ></button>
+
+          </div>
+
+          <!-- GRÁFICO ESTADÍSTICO -->
+
+          <div
+            *ngIf="reporte.filas.length"
+            class="report-chart"
+          >
+
+            <p-chart
+              type="bar"
+              [data]="reporte.chart"
+              [options]="chartOptions"
+              height="300px"
+            ></p-chart>
+
+          </div>
+
+          <!-- TABLA DE RESULTADOS -->
+
+          <p-table
+            [value]="reporte.filas"
+            [paginator]="reporte.filas.length > 5"
+            [rows]="5"
+            [rowsPerPageOptions]="[5, 10, 20]"
+            [tableStyle]="{ 'min-width': '20rem' }"
+            styleClass="p-datatable-sm"
+          >
+
+            <ng-template pTemplate="header">
+
+              <tr>
+
+                <th>
+                  Indicador
+                </th>
+
+                <th style="text-align:right;">
+                  Cantidad
+                </th>
+
+              </tr>
+
+            </ng-template>
+
+            <ng-template pTemplate="body" let-fila>
+
+              <tr>
+
+                <td>
+                  {{ fila.concepto }}
+                </td>
+
+                <td style="text-align:right;">
+
+                  <strong>
+                    {{ fila.cantidad | number:'1.0-2' }}
+                  </strong>
+
+                </td>
+
+              </tr>
+
+            </ng-template>
+
+            <ng-template pTemplate="emptymessage">
+
+              <tr>
+
+                <td colspan="2" class="report-empty">
+
+                  <i
+                    class="pi pi-inbox text-2xl mb-2"
+                    aria-hidden="true"
+                  ></i>
+
+                  <div>
+                    No hay registros disponibles.
+                  </div>
+
+                </td>
+
+              </tr>
+
+            </ng-template>
+
+          </p-table>
+
         </div>
 
-        <div style="height: 320px;">
-          <p-chart type="bar" [data]="chartTopRazas" [options]="chartOptionsBar"></p-chart>
-        </div>
       </div>
 
-      <!-- Solicitudes stacked -->
-      <div class="card">
-        <div class="flex justify-content-between align-items-center mb-3">
-          <div class="text-xl font-semibold">Solicitudes por tutor (stacked)</div>
-          <i class="pi pi-ellipsis-v text-color-secondary"></i>
+      <!-- DETALLE DE SEGUIMIENTOS POSTADOPCIÓN -->
+
+      <div class="col-span-12">
+
+        <div class="card">
+
+          <div class="report-header mb-4">
+
+            <div>
+
+              <div class="report-title">
+                Detalle de seguimientos postadopción
+              </div>
+
+              <div class="report-subtitle">
+                Consulta las evidencias registradas
+                para cada seguimiento de adopción.
+              </div>
+
+            </div>
+
+            <button
+              pButton
+              type="button"
+              icon="pi pi-file-pdf"
+              label="Descargar detalle PDF"
+              severity="danger"
+              [outlined]="true"
+              (click)="exportSeguimientoDetalle()"
+              [disabled]="busy || !loaded"
+            ></button>
+
+          </div>
+
+          <p-table
+            [value]="seguimientoDetalle"
+            [paginator]="seguimientoDetalle.length > 10"
+            [rows]="10"
+            [rowsPerPageOptions]="[10, 20, 50]"
+            [scrollable]="true"
+            dataKey="id"
+            [tableStyle]="{ 'min-width': '65rem' }"
+          >
+
+            <!-- ENCABEZADOS -->
+
+            <ng-template pTemplate="header">
+
+              <tr>
+
+                <th>ID</th>
+
+                <th>Solicitud</th>
+
+                <th>Mascota</th>
+
+                <th>Modo</th>
+
+                <th>Frecuencia</th>
+
+                <th>Evidencias</th>
+
+                <th>Último envío</th>
+
+                <th>Estado</th>
+
+              </tr>
+
+            </ng-template>
+
+            <!-- REGISTROS DE SEGUIMIENTO -->
+
+            <ng-template pTemplate="body" let-fila>
+
+              <tr>
+
+                <!-- IDENTIFICADOR -->
+
+                <td>
+                  #{{ fila.id }}
+                </td>
+
+                <!-- SOLICITUD DE ADOPCIÓN -->
+
+                <td>
+                  #{{ fila.solicitud }}
+                </td>
+
+                <!-- MASCOTA -->
+
+                <td>
+
+                  <span class="font-medium">
+
+                    {{ fila.mascota }}
+
+                  </span>
+
+                </td>
+
+                <!-- MODO DE SEGUIMIENTO -->
+
+                <td>
+
+                  <span
+                    class="flex align-items-center gap-2"
+                  >
+
+                    <i
+                      class="pi"
+                      [ngClass]="
+                        fila.modo === 'AUTO'
+                          ? 'pi-clock'
+                          : 'pi-envelope'
+                      "
+                      aria-hidden="true"
+                    ></i>
+
+                    {{
+                      fila.modo === 'AUTO'
+                        ? 'Automático'
+                        : 'Manual'
+                    }}
+
+                  </span>
+
+                </td>
+
+                <!-- FRECUENCIA -->
+
+                <td>
+                  {{ fila.frecuencia }}
+                </td>
+
+                <!-- CANTIDAD DE EVIDENCIAS -->
+
+                <td>
+
+                  <strong>
+                    {{ fila.evidencias }}
+                  </strong>
+
+                </td>
+
+                <!-- ÚLTIMA EVIDENCIA ENVIADA -->
+
+                <td>
+
+                  {{
+                    fila.ultimoEnvio
+                      ? (
+                          fila.ultimoEnvio
+                            | date:'dd/MM/yyyy HH:mm'
+                        )
+                      : 'Sin envío'
+                  }}
+
+                </td>
+
+                <!-- ESTADO DEL SEGUIMIENTO -->
+
+                <td>
+
+                  <span
+                    class="estado-pill"
+                    [ngClass]="estadoClass(fila.estado)"
+                  >
+                    {{ fila.estado }}
+                  </span>
+
+                </td>
+
+              </tr>
+
+            </ng-template>
+
+            <!-- TABLA VACÍA -->
+
+            <ng-template pTemplate="emptymessage">
+
+              <tr>
+
+                <td colspan="8" class="report-empty">
+
+                  <i
+                    class="pi pi-inbox text-3xl mb-3"
+                    aria-hidden="true"
+                  ></i>
+
+                  <div class="font-medium">
+
+                    No existen seguimientos registrados.
+
+                  </div>
+
+                  <small class="text-color-secondary">
+
+                    Los seguimientos aparecerán cuando
+                    se registren sus configuraciones.
+
+                  </small>
+
+                </td>
+
+              </tr>
+
+            </ng-template>
+
+          </p-table>
+
         </div>
 
-        <div style="height: 340px;">
-          <p-chart type="bar" [data]="chartSolicitudesTutor" [options]="chartOptionsStacked"></p-chart>
-        </div>
       </div>
 
-      <!-- Tabla atrasados -->
-      <div class="card">
-        <div class="flex justify-content-between align-items-center mb-3">
-          <div class="text-xl font-semibold">Seguimientos atrasados (detalle)</div>
-          <i class="pi pi-ellipsis-v text-color-secondary"></i>
+      <!-- OBSERVACIONES ESTADÍSTICAS -->
+
+      <div class="col-span-12">
+
+        <div class="card">
+
+          <div class="report-title mb-3">
+
+            <i
+              class="pi pi-info-circle mr-2"
+              aria-hidden="true"
+            ></i>
+
+            Observaciones de los reportes
+
+          </div>
+
+          <div class="report-note">
+
+            <p class="mt-0">
+
+              <strong>Inventario de mascotas:</strong>
+
+              Las cantidades se calculan a partir
+              de los registros existentes en el sistema,
+              considerando su estado actual.
+
+            </p>
+
+            <p>
+
+              <strong>Adopciones:</strong>
+
+              Las mascotas con adopción aprobada
+              se contabilizan mediante las solicitudes
+              aprobadas, sin duplicar mascotas.
+
+            </p>
+
+            <p>
+
+              <strong>Seguimientos:</strong>
+
+              Las configuraciones sin iniciar
+              se diferencian de los seguimientos
+              iniciados que todavía no tienen evidencias.
+
+            </p>
+
+            <p>
+
+              <strong>Evidencias:</strong>
+
+              Se contabilizan los registros
+              realmente enviados por los adoptantes
+              y asociados a un seguimiento.
+
+            </p>
+
+            <p>
+
+              <strong>Privacidad:</strong>
+
+              Los reportes estadísticos no incluyen
+              documentos personales ni enlaces privados
+              de almacenamiento en AWS S3.
+
+            </p>
+
+            <p class="mb-0">
+
+              <strong>Alcance:</strong>
+
+              Las estadísticas corresponden a los
+              registros consultados al momento
+              de actualizar los reportes.
+
+            </p>
+
+          </div>
+
         </div>
 
-        <p-table
-          [value]="onlyAtrasadosDetalle()"
-          [paginator]="true"
-          [rows]="5"
-          dataKey="solicitud_id"
-          responsiveLayout="scroll"
-        >
-          <ng-template pTemplate="header">
-            <tr>
-              <th>Solicitud</th>
-              <th>Mascota</th>
-              <th>Adoptante</th>
-              <th>Frecuencia</th>
-              <th>Último envío</th>
-            </tr>
-          </ng-template>
-
-          <ng-template pTemplate="body" let-d>
-            <tr>
-              <td>{{ d.solicitud_id }}</td>
-              <td>{{ d.mascota }}</td>
-              <td>{{ d.adoptante }}</td>
-              <td>{{ d.frecuencia || '-' }}</td>
-              <td>{{ d.ultimo_envio || '-' }}</td>
-            </tr>
-          </ng-template>
-
-          <ng-template pTemplate="emptymessage">
-            <tr><td colspan="5">No hay atrasados.</td></tr>
-          </ng-template>
-        </p-table>
       </div>
+
     </div>
-  </div>
-</div>
+
+  </ng-container>
+
+</ng-container>

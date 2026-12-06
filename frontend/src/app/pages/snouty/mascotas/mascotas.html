@@ -1,11 +1,7 @@
 
 <p-toast></p-toast>
 
-<div class="p-3">
-
-  <!-- ====================================================== -->
-  <!-- ENCABEZADO -->
-  <!-- ====================================================== -->
+<div class="p-3" *ngIf="canRead; else denied">
 
   <div
     style="
@@ -18,6 +14,7 @@
     <h2 style="margin:0;">Mascotas</h2>
 
     <button
+      *ngIf="isAdminUser"
       pButton
       type="button"
       label="Nueva mascota"
@@ -28,18 +25,41 @@
 
   </div>
 
+  <!-- ERRORES DE CARGA -->
 
-  <!-- ====================================================== -->
+  <p *ngIf="loadError" role="alert">
+    {{ loadError }}
+
+    <button
+      pButton
+      type="button"
+      label="Reintentar"
+      (click)="loadMascotas()"
+      [disabled]="busy">
+    </button>
+  </p>
+
+  <p *ngIf="catalogError && isAdminUser" role="alert">
+    {{ catalogError }}
+
+    <button
+      pButton
+      type="button"
+      label="Reintentar"
+      (click)="loadCatalogos()"
+      [disabled]="busy">
+    </button>
+  </p>
+
   <!-- TABLA DE MASCOTAS -->
-  <!-- ====================================================== -->
 
   <p-table
+    [loading]="loading"
+    dataKey="id"
     [value]="mascotas"
     [paginator]="true"
     [rows]="10"
     [responsiveLayout]="'scroll'">
-
-    <!-- ENCABEZADOS -->
 
     <ng-template pTemplate="header">
 
@@ -57,9 +77,6 @@
 
     </ng-template>
 
-
-    <!-- FILAS -->
-
     <ng-template pTemplate="body" let-row>
 
       <tr>
@@ -70,48 +87,53 @@
 
         <td>{{ row.nombre }}</td>
 
-        <td>
-          {{ nombreEspecie(row.especie_id) }}
-        </td>
+        <td>{{ row.especie_nombre }}</td>
 
-        <td>
-          {{ nombreRaza(row.raza_id) }}
-        </td>
+        <td>{{ row.raza_nombre }}</td>
 
         <td>
           {{ row.sexo === 'M' ? 'Macho' : 'Hembra' }}
         </td>
 
-        <td>
-          {{ edadLabel(row) }}
-        </td>
+        <td>{{ edadLabel(row) }}</td>
 
-        <td>
-          {{ row.estado }}
-        </td>
+        <td>{{ row.estado }}</td>
 
-        <td>
-          {{ tutorLabel(row) }}
-        </td>
+        <td>{{ tutorLabel(row) }}</td>
 
         <td style="display:flex; gap:6px;">
 
           <button
+            *ngIf="isAdminUser"
             pButton
             type="button"
             icon="pi pi-pencil"
             class="p-button-sm"
             (click)="edit(row)"
-            [disabled]="!canEdit(row)">
+            [disabled]="!canEdit(row)"
+            aria-label="Editar mascota">
           </button>
 
           <button
+            *ngIf="isAdminUser"
             pButton
             type="button"
             icon="pi pi-trash"
             class="p-button-sm p-button-danger"
             (click)="openDeleteConfirm(row)"
-            [disabled]="!canDelete(row)">
+            [disabled]="!canDelete(row)"
+            aria-label="Eliminar mascota">
+          </button>
+
+          <button
+            *ngIf="canDeactivate(row)"
+            pButton
+            type="button"
+            icon="pi pi-ban"
+            class="p-button-sm p-button-secondary"
+            title="Desactivar mascota"
+            aria-label="Desactivar mascota"
+            (click)="openDeactivateConfirm(row)">
           </button>
 
         </td>
@@ -120,14 +142,13 @@
 
     </ng-template>
 
-
-    <!-- TABLA VACÍA -->
-
     <ng-template pTemplate="emptymessage">
 
       <tr>
         <td colspan="9">
-          No hay mascotas registradas.
+          {{ loadError
+            ? 'No se pudo cargar la lista.'
+            : 'No hay mascotas registradas.' }}
         </td>
       </tr>
 
@@ -137,16 +158,16 @@
 
 </div>
 
-
-<!-- ======================================================== -->
-<!-- FORMULARIO NUEVA MASCOTA / EDITAR MASCOTA -->
-<!-- ======================================================== -->
+<!-- REGISTRO Y EDICIÓN DE MASCOTAS -->
 
 <p-dialog
+  *ngIf="isAdminUser"
   [(visible)]="dialogVisible"
   [modal]="true"
   [draggable]="false"
-  [dismissableMask]="true"
+  [dismissableMask]="false"
+  [closable]="!saving"
+  [closeOnEscape]="!saving"
   [style]="{
     width: '1100px',
     'max-width': '95vw'
@@ -156,17 +177,16 @@
     overflow: 'auto',
     display: 'block'
   }"
-  [header]="editingId !== null ? 'Editar mascota' : 'Nueva mascota'">
+  [header]="editingId !== null
+    ? 'Editar mascota'
+    : 'Nueva mascota'">
 
   <form
     [formGroup]="form"
     style="width:100%;"
     (ngSubmit)="save()">
 
-
-    <!-- ==================================================== -->
-    <!-- IDENTIFICADOR DE LA MASCOTA -->
-    <!-- ==================================================== -->
+    <!-- IDENTIFICADOR -->
 
     <div
       *ngIf="editingId !== null"
@@ -190,26 +210,20 @@
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- PASOS DEL FORMULARIO -->
-    <!-- ==================================================== -->
+    <!-- NAVEGACIÓN POR PASOS -->
 
     <div style="margin-bottom:20px;">
 
       <p-steps
         [model]="stepItems"
-        [(activeIndex)]="activeStepIndex"
+        [activeIndex]="activeStepIndex"
         (activeIndexChange)="goStep($event)"
         [readonly]="false">
       </p-steps>
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- STEP 0: DATOS BÁSICOS -->
-    <!-- ==================================================== -->
+    <!-- PASO 1: DATOS BÁSICOS -->
 
     <div
       *ngIf="activeStepIndex === 0"
@@ -227,18 +241,11 @@
           gap:40px;
         ">
 
-
-        <!-- ================================================= -->
         <!-- COLUMNA IZQUIERDA -->
-        <!-- ================================================= -->
 
         <div style="flex:1; min-width:280px;">
 
-
-          <!-- =============================================== -->
-          <!-- NOMBRE DE LA MASCOTA -->
-          <!-- VALIDACIÓN DE NOMBRES DUPLICADOS -->
-          <!-- =============================================== -->
+          <!-- NOMBRE -->
 
           <div style="margin-bottom:16px;">
 
@@ -262,8 +269,6 @@
               [class.ng-dirty]="isInvalid('nombre')"
               style="width:100%;" />
 
-            <!-- MENSAJE DE ERROR -->
-
             <small
               *ngIf="isInvalid('nombre')"
               style="
@@ -274,24 +279,20 @@
               ">
 
               <i class="pi pi-exclamation-circle"></i>
-
               {{ errorText('nombre') }}
 
             </small>
 
           </div>
 
-
-          <!-- =============================================== -->
           <!-- ESPECIE -->
-          <!-- =============================================== -->
 
           <div style="margin-bottom:16px;">
 
             <label>Especie *</label>
 
             <select
-              formControlName="especie_id"
+              formControlName="especie"
               class="p-inputtext"
               style="width:100%;">
 
@@ -309,17 +310,14 @@
 
           </div>
 
-
-          <!-- =============================================== -->
           <!-- RAZA -->
-          <!-- =============================================== -->
 
           <div style="margin-bottom:16px;">
 
-            <label>Raza</label>
+            <label>Raza *</label>
 
             <select
-              formControlName="raza_id"
+              formControlName="raza"
               class="p-inputtext"
               style="width:100%;">
 
@@ -337,71 +335,51 @@
 
           </div>
 
-
-          <!-- =============================================== -->
-          <!-- EDAD -->
-          <!-- =============================================== -->
+          <!-- FECHA DE NACIMIENTO -->
 
           <div>
 
-            <label>Edad</label>
+            <label for="fechaNacimiento">
+              Fecha de nacimiento
+            </label>
 
-            <div style="display:flex; gap:10px;">
+            <input
+              id="fechaNacimiento"
+              type="date"
+              class="p-inputtext"
+              formControlName="fecha_nacimiento"
+              style="width:100%;" />
 
-              <input
-                type="number"
-                class="p-inputtext"
-                formControlName="edad_valor"
-                min="0"
-                style="flex:1; min-width:0;" />
-
-              <select
-                class="p-inputtext"
-                formControlName="edad_unidad"
-                style="flex:1; min-width:0;">
-
-                <option
-                  *ngFor="let u of edadUnidadOptions"
-                  [ngValue]="u.value">
-                  {{ u.label }}
-                </option>
-
-              </select>
-
-            </div>
+            <small
+              *ngIf="isInvalid('fecha_nacimiento')"
+              class="text-red-500">
+              {{ errorText('fecha_nacimiento') }}
+            </small>
 
           </div>
 
         </div>
 
-
-        <!-- ================================================= -->
         <!-- COLUMNA DERECHA -->
-        <!-- ================================================= -->
 
         <div style="flex:1; min-width:280px;">
 
-
-          <!-- =============================================== -->
           <!-- FECHA DE REGISTRO -->
-          <!-- =============================================== -->
 
           <div style="margin-bottom:16px;">
 
             <label>Fecha registro *</label>
 
             <input
-              type="date"
+              type="datetime-local"
+              step="1"
               class="p-inputtext"
               formControlName="fecha_registro"
               style="width:100%;" />
 
           </div>
 
-
-          <!-- =============================================== -->
           <!-- ESTADO -->
-          <!-- =============================================== -->
 
           <div style="margin-bottom:16px;">
 
@@ -422,10 +400,7 @@
 
           </div>
 
-
-          <!-- =============================================== -->
           <!-- SEXO -->
-          <!-- =============================================== -->
 
           <div style="margin-bottom:16px;">
 
@@ -446,10 +421,7 @@
 
           </div>
 
-
-          <!-- =============================================== -->
           <!-- TUTOR -->
-          <!-- =============================================== -->
 
           <div *ngIf="isAdminUser">
 
@@ -470,11 +442,11 @@
             </div>
 
             <p-autoComplete
-              [(ngModel)]="tutorSeleccionado"
-              [ngModelOptions]="{ standalone: true }"
+              formControlName="tutor"
+              [forceSelection]="true"
+              [showClear]="true"
               [suggestions]="tutoresFiltrados"
               (completeMethod)="onTutorComplete($event)"
-              (onSelect)="onTutorSelect($event)"
               [optionLabel]="'label'"
               [dropdown]="true"
               placeholder="Buscar tutor..."
@@ -501,15 +473,9 @@
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- STEP 1: CARACTERÍSTICAS -->
-    <!-- ==================================================== -->
+    <!-- PASO 2: CARACTERÍSTICAS -->
 
     <div *ngIf="activeStepIndex === 1">
-
-
-      <!-- COLOR -->
 
       <div style="margin-bottom:16px;">
 
@@ -518,29 +484,23 @@
         <input
           pInputText
           formControlName="color"
+          maxlength="50"
           style="width:100%;" />
 
       </div>
-
-
-      <!-- TAMAÑO -->
 
       <div style="margin-bottom:16px;">
 
-        <label>Tamaño (cm)</label>
+        <label>Tamaño</label>
 
         <input
-          type="number"
+          type="text"
           class="p-inputtext"
-          formControlName="tamano_cm"
-          min="0"
-          max="300"
+          formControlName="tamanio"
+          maxlength="50"
           style="width:100%;" />
 
       </div>
-
-
-      <!-- DESCRIPCIÓN -->
 
       <div>
 
@@ -557,10 +517,7 @@
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- STEP 2: UBICACIÓN -->
-    <!-- ==================================================== -->
+    <!-- PASO 3: UBICACIÓN -->
 
     <div *ngIf="activeStepIndex === 2">
 
@@ -569,62 +526,41 @@
       <input
         pInputText
         formControlName="ubicacion"
+        maxlength="255"
         style="width:100%;" />
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- STEP 3: CONFIRMAR DATOS -->
-    <!-- ==================================================== -->
+    <!-- PASO 4: CONFIRMACIÓN -->
 
     <div *ngIf="activeStepIndex === 3">
 
       <h3>Confirmar datos de la mascota</h3>
 
-
-      <!-- ID -->
-
       <p *ngIf="editingId !== null">
-
         <b>ID de mascota:</b>
         {{ editingId }}
-
       </p>
 
       <p *ngIf="editingId === null">
-
         <b>ID de mascota:</b>
         Se asignará automáticamente al guardar.
-
       </p>
-
-
-      <!-- NOMBRE -->
 
       <p>
         <b>Nombre:</b>
         {{ form.get('nombre')?.value }}
       </p>
 
-
-      <!-- FECHA -->
-
       <p>
         <b>Fecha:</b>
         {{ form.get('fecha_registro')?.value }}
       </p>
 
-
-      <!-- ESTADO -->
-
       <p>
         <b>Estado:</b>
         {{ form.get('estado')?.value }}
       </p>
-
-
-      <!-- SEXO -->
 
       <p>
         <b>Sexo:</b>
@@ -635,84 +571,69 @@
         }}
       </p>
 
-
-      <!-- ESPECIE -->
-
       <p>
         <b>Especie:</b>
         {{
           nombreEspecie(
-            form.get('especie_id')?.value
+            form.controls.especie.value
           )
         }}
       </p>
-
-
-      <!-- RAZA -->
 
       <p>
         <b>Raza:</b>
         {{
           nombreRaza(
-            form.get('raza_id')?.value
+            form.controls.raza.value
           ) || 'Sin especificar'
         }}
       </p>
 
-
-      <!-- EDAD -->
-
       <p>
-        <b>Edad:</b>
-        {{ edadUIValue() }}
+        <b>Fecha de nacimiento:</b>
+        {{
+          form.controls.fecha_nacimiento.value
+            || 'Sin especificar'
+        }}
       </p>
-
-
-      <!-- TUTOR -->
 
       <p>
         <b>Tutor:</b>
         {{ getTutorSeleccionadoLabel() }}
       </p>
 
-
-      <!-- COLOR -->
-
       <p>
         <b>Color:</b>
-        {{ form.get('color')?.value || 'Sin especificar' }}
+        {{
+          form.get('color')?.value
+            || 'Sin especificar'
+        }}
       </p>
-
-
-      <!-- TAMAÑO -->
 
       <p>
         <b>Tamaño:</b>
-        {{ form.get('tamano_cm')?.value ?? '-' }} cm
+        {{ form.controls.tamanio.value || '-' }}
       </p>
-
-
-      <!-- UBICACIÓN -->
 
       <p>
         <b>Ubicación:</b>
-        {{ form.get('ubicacion')?.value || 'Sin especificar' }}
+        {{
+          form.get('ubicacion')?.value
+            || 'Sin especificar'
+        }}
       </p>
-
-
-      <!-- DESCRIPCIÓN -->
 
       <p>
         <b>Descripción:</b>
-        {{ form.get('descripcion')?.value || 'Sin descripción' }}
+        {{
+          form.get('descripcion')?.value
+            || 'Sin descripción'
+        }}
       </p>
 
     </div>
 
-
-    <!-- ==================================================== -->
-    <!-- BOTONES DE NAVEGACIÓN Y GUARDADO -->
-    <!-- ==================================================== -->
+    <!-- BOTONES DE NAVEGACIÓN -->
 
     <div
       style="
@@ -724,8 +645,6 @@
         margin-top:30px;
       ">
 
-      <!-- ATRÁS -->
-
       <button
         pButton
         type="button"
@@ -733,13 +652,10 @@
         icon="pi pi-arrow-left"
         class="p-button-secondary"
         (click)="prevStep()"
-        [disabled]="activeStepIndex === 0">
+        [disabled]="saving || activeStepIndex === 0">
       </button>
 
-
       <div style="display:flex; gap:10px; flex-wrap:wrap;">
-
-        <!-- SIGUIENTE -->
 
         <button
           pButton
@@ -748,23 +664,21 @@
           icon="pi pi-arrow-right"
           iconPos="right"
           (click)="nextStep()"
-          [disabled]="activeStepIndex === 3">
+          [disabled]="saving || activeStepIndex === 3">
         </button>
 
-
-        <!-- GUARDAR -->
-
         <button
+          *ngIf="activeStepIndex === 3"
           pButton
           type="button"
-          label="Guardar"
+          [label]="editingId === null
+            ? 'Guardar'
+            : 'Actualizar'"
+          [loading]="saving"
           icon="pi pi-check"
           (click)="save()"
           [disabled]="saving">
         </button>
-
-
-        <!-- CERRAR -->
 
         <button
           pButton
@@ -783,10 +697,7 @@
 
 </p-dialog>
 
-
-<!-- ======================================================== -->
-<!-- CONFIRMACIÓN DE ELIMINACIÓN -->
-<!-- ======================================================== -->
+<!-- CONFIRMACIÓN DE ELIMINACIÓN O DESACTIVACIÓN -->
 
 <p-dialog
   [(visible)]="confirmVisible"
@@ -797,12 +708,16 @@
     width: '500px',
     'max-width': '95vw'
   }"
-  header="Confirmar eliminación">
+  [header]="desactivar
+    ? 'Confirmar desactivación'
+    : 'Confirmar eliminación'"
+  [closeOnEscape]="!saving">
 
   <ng-container *ngIf="mascotaToDelete as mascota">
 
     <p>
-      ¿Seguro que deseas eliminar a
+      ¿Seguro que deseas
+      {{ desactivar ? 'desactivar' : 'eliminar' }} a
       <b>{{ mascota.nombre }}</b>?
     </p>
 
@@ -813,17 +728,11 @@
 
   </ng-container>
 
-
-  <!-- MENSAJE DE ERROR AL ELIMINAR -->
-
   <p
     *ngIf="deleteError"
     style="color:#dc2626;">
     {{ deleteError }}
   </p>
-
-
-  <!-- BOTONES -->
 
   <div
     style="
@@ -845,7 +754,10 @@
     <button
       pButton
       type="button"
-      label="Eliminar"
+      [label]="desactivar
+        ? 'Desactivar'
+        : 'Eliminar'"
+      [loading]="saving"
       class="p-button-danger"
       (click)="confirmDelete()"
       [disabled]="saving">
@@ -854,3 +766,11 @@
   </div>
 
 </p-dialog>
+
+<!-- ACCESO NO AUTORIZADO -->
+
+<ng-template #denied>
+  <p role="alert">
+    Debes iniciar sesión con un usuario autorizado.
+  </p>
+</ng-template>

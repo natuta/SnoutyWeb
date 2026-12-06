@@ -1,515 +1,236 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, DestroyRef, OnInit, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
-import { FormBuilder, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
-import { HttpClient, HttpErrorResponse, HttpResponse } from '@angular/common/http';
-
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Observable, defer, finalize, forkJoin, map, of, switchMap } from 'rxjs';
 import { TableModule } from 'primeng/table';
 import { ButtonModule } from 'primeng/button';
 import { DialogModule } from 'primeng/dialog';
 import { RatingModule } from 'primeng/rating';
-import { AutoCompleteModule } from 'primeng/autocomplete';
+import { InputTextModule } from 'primeng/inputtext';
 import { ToastModule } from 'primeng/toast';
-import { StepsModule } from 'primeng/steps';
-
 import { MessageService } from 'primeng/api';
-import { AuthService, UserRole } from '../../auth/services/auth.service';
+import type { Valoracion, SolicitudAdopcion } from '../../../models/snouty.models';
+import { AuthService } from '../../auth/services/auth.service';
+import { environment } from '../../../../environments/environment';
 
-const API_URL = 'https://snoutyweb.onrender.com/api';
-
-export interface UsuarioCalificable {
-  id: number;
-  perfilId: number;
-  username: string;
-  nombres: string;
-  apellidos: string;
-  email: string;
-  displayName: string;
-  promedio_puntuacion?: number;
-  total_valoraciones?: number;
-}
-
-export interface Valoracion {
-  id: number;
-  usuario?: number;
-  usuario_id?: number;
-  usuario_email?: string;
-
-  autor?: number;
-  autor_id?: number;
-  autor_email?: string;
-
-  puntuacion: number;
-  comentario: string | null;
-  creado_en: string;
-}
+type PerfilApi = { id: number; user: { id: number; email?: string; perfil_usuario: { nombres: string; apellidos: string } } };
+type ValoracionApi = Omit<Valoracion, 'autor'> & { autor_id: number; autor_email?: string; usuario_id: number };
+type RankingApi = { usuario: number; promedio_puntuacion: number; total_valoraciones: number };
+type Pagina<T> = { results: T[]; next: string | null };
+type UsuarioFila = { id: number; displayName: string; promedio: number; total: number; elegible: boolean };
 
 @Component({
   selector: 'app-snouty-valoraciones-page',
   standalone: true,
+  imports: [CommonModule, ReactiveFormsModule, TableModule, ButtonModule, DialogModule, RatingModule, InputTextModule, ToastModule],
   providers: [MessageService],
-  imports: [
-    CommonModule,
-    FormsModule,
-    ReactiveFormsModule,
-    TableModule,
-    ButtonModule,
-    DialogModule,
-    RatingModule,
-    AutoCompleteModule,
-    ToastModule,
-    StepsModule,
-  ],
   templateUrl: './valoraciones.html',
   styles: [`
-    .snouty-page{
-      min-height: calc(100vh - 2rem);
-      padding: 2rem 1rem;
-      background: #f3f5f8;
-      display: flex;
-      justify-content: center;
-    }
-
-    .snouty-container{
-      width: min(1200px, 100%);
-      display: flex;
-      flex-direction: column;
-      gap: 1.25rem;
-    }
-
-    .snouty-card{
-      background: #ffffff;
-      border: 1px solid #eef2f7;
-      border-radius: 18px;
-      box-shadow: 0 14px 40px rgba(16,24,40,.10);
-      padding: 1.25rem;
-    }
-
-    .card-head{
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 1rem;
-      margin-bottom: .75rem;
-    }
-
-    .title{
-      margin: 0;
-      font-weight: 900;
-      color: #111827;
-      font-size: 1.3rem;
-    }
-
-    .subtitle{
-      margin: .25rem 0 0;
-      color: #6b7280;
-      font-size: .95rem;
-    }
-
-    .toolbar{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: .75rem;
-      flex-wrap: wrap;
-      margin-top: .75rem;
-    }
-
-    .search{
-      display: flex;
-      align-items: center;
-      gap: .6rem;
-      width: 100%;
-      max-width: 560px;
-      padding: .6rem .75rem;
-      border-radius: 12px;
-      border: 1px solid #e5e7eb;
-      background: #ffffff;
-    }
-
-    .search i{
-      color: #6b7280;
-      font-size: 1rem;
-    }
-
-    :host ::ng-deep .valoraciones-autocomplete{
-      width: 100% !important;
-      flex: 1 !important;
-    }
-
-    :host ::ng-deep .valoraciones-autocomplete .p-autocomplete,
-    :host ::ng-deep .valoraciones-autocomplete .p-autocomplete-input{
-      width: 100% !important;
-    }
-
-    :host ::ng-deep .valoraciones-autocomplete .p-autocomplete-input{
-      border: none !important;
-      outline: none !important;
-      box-shadow: none !important;
-      background: transparent !important;
-      padding: 0 !important;
-      font-size: .95rem !important;
-    }
-
-    .icon-btn{
-      width: 44px;
-      height: 44px;
-      border-radius: 12px !important;
-    }
-
-    .table-wrap{
-      border-top: 1px solid #eef2f7;
-      padding-top: .75rem;
-      margin-top: .75rem;
-    }
-
-    :host ::ng-deep .p-datatable .p-datatable-thead > tr > th{
-      background: #ffffff !important;
-      color: #374151 !important;
-      font-weight: 900 !important;
-      border: 0 !important;
-      border-bottom: 1px solid #eef2f7 !important;
-      padding: .95rem .9rem !important;
-      text-align: left;
-    }
-
-    :host ::ng-deep .p-datatable .p-datatable-tbody > tr > td{
-      background: #ffffff !important;
-      color: #111827 !important;
-      border: 0 !important;
-      border-bottom: 1px solid #f1f5f9 !important;
-      padding: .9rem .9rem !important;
-    }
-
-    :host ::ng-deep .p-datatable .p-datatable-tbody > tr:hover > td{
-      background: #fafafa !important;
-    }
-
-    :host ::ng-deep .p-paginator{
-      background: #ffffff !important;
-      border: 0 !important;
-      justify-content: center !important;
-      padding-top: 1rem !important;
-    }
-
-    :host ::ng-deep .p-rating .p-rating-icon{
-      font-size: 1.2rem;
-    }
-
-    .admin-banner{
-      color: #6b7280;
-      font-size: .95rem;
-    }
-
-    .section-title{
-      margin: .25rem 0 1rem;
-      font-weight: 900;
-      text-align: center;
-      color: #111827;
-    }
-
-    .form-grid{
-      display: grid;
-      gap: .75rem;
-      max-width: 560px;
-      margin: 0 auto;
-    }
-
-    .hint{
-      font-size: .9rem;
-      color: #6b7280;
-      text-align: center;
-      margin-top: .25rem;
-    }
-
-    .error-text{
-      font-size: .85rem;
-      color: #ef4444;
-      margin-top: -0.35rem;
-    }
-
-    .textarea{
-      width: 100%;
-      resize: vertical;
-      min-height: 110px;
-      border-radius: 12px;
-      border: 1px solid #e5e7eb;
-      padding: .75rem .85rem;
-      font-family: inherit;
-      font-size: .95rem;
-      outline: none;
-    }
-
-    .textarea:focus{
-      border-color: #c7d2fe;
-      box-shadow: 0 0 0 3px rgba(99,102,241,.15);
-    }
-
-    :host ::ng-deep .p-toast.p-toast-top-center{ top: 22px; }
-    :host ::ng-deep .p-toast .p-toast-message{
-      border-radius: 14px;
-      box-shadow: 0 12px 28px rgba(0,0,0,0.18);
-    }
-  `],
+    .snouty-page { min-height: calc(100vh - 2rem); padding: 2rem 1rem; background: var(--surface-ground, #f3f5f8); }
+    .snouty-container { max-width: 1200px; margin: auto; }
+    .snouty-card { background: var(--surface-card, #fff); border: 1px solid var(--surface-border, #eef2f7); border-radius: 18px; box-shadow: 0 14px 40px rgba(16,24,40,.10); padding: 1.25rem; }
+    .title { margin: 0; font-weight: 800; font-size: 1.3rem; }
+    .subtitle, .hint { color: var(--text-color-secondary, #6b7280); font-size: .9rem; }
+    .toolbar, .search, .actions { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+    .toolbar { justify-content: space-between; margin: 1rem 0; }
+    .search { flex: 1; max-width: 560px; }
+    .search input { flex: 1; min-width: 150px; }
+    .table-wrap { overflow-x: auto; }
+    .section-title { margin: 1rem 0; font-weight: 700; }
+    .form-grid { display: grid; gap: .75rem; }
+    .textarea { width: 100%; resize: vertical; min-height: 110px; }
+    .actions { justify-content: flex-end; margin-top: 1rem; }
+    .error-text { color: var(--red-600, #dc2626); font-size: .9rem; }
+    .comment { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .stars { color: #b7791f; white-space: nowrap; }
+  `]
 })
 export class SnoutyValoracionesPage implements OnInit {
-  tituloLista = 'Valoraciones';
-  endpointLista = `${API_URL}/perfiles-adoptante/`;
+  private readonly http = inject(HttpClient);
+  private readonly auth = inject(AuthService);
+  private readonly fb = inject(FormBuilder);
+  private readonly msg = inject(MessageService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly api = environment.apiUrl.replace(/\/+$/, '');
+  private readonly base = `${this.api}/valoraciones/`;
+  private session = '';
 
-  usuarios: UsuarioCalificable[] = [];
-  filteredUsuarios: UsuarioCalificable[] = [];
-
-  searchValue: any = null;
-  suggestions: UsuarioCalificable[] = [];
-
+  usuarios: UsuarioFila[] = [];
+  valoracionesUsuario: ValoracionApi[] = [];
+  search = '';
+  selectedUsuario: UsuarioFila | null = null;
   displayDialog = false;
-  selectedUsuario: UsuarioCalificable | null = null;
+  loading = false;
+  detailLoading = false;
+  saving = false;
+  loaded = false;
+  detailLoaded = false;
+  loadError = '';
+  detailError = '';
+  readonly form = this.fb.group({
+    puntuacion: this.fb.control<number | null>(null, [Validators.required, Validators.min(1), Validators.max(5)]),
+    comentario: this.fb.nonNullable.control('', Validators.maxLength(280))
+  });
 
-  valoracionesUsuario: Valoracion[] = [];
-
-  valoracionForm!: FormGroup;
-  submitted = false;
-  savingValoracion = false;
-
-  isAdmin = false;
-
-  stepIndex = 0;
-  steps = [{ label: 'Nueva valoración' }, { label: 'Recibidas' }];
-
-  constructor(
-    private http: HttpClient,
-    private auth: AuthService,
-    private fb: FormBuilder,
-    private messageService: MessageService
-  ) {}
+  get isAdmin(): boolean { return this.auth.hasRole(['ADMIN']); }
+  get isTutor(): boolean { return this.auth.hasRole(['TUTOR']); }
+  get canRead(): boolean { return this.isAdmin || this.isTutor; }
+  get busy(): boolean { return this.loading || this.detailLoading || this.saving; }
+  get filteredUsuarios(): UsuarioFila[] {
+    const q = this.normalize(this.search);
+    return q ? this.usuarios.filter(u => this.normalize(u.displayName).includes(q)) : this.usuarios;
+  }
+  get propia(): ValoracionApi | undefined {
+    const email = this.auth.getCurrentUser()?.email;
+    return email ? this.valoracionesUsuario.find(v => v.autor_email === email) : undefined;
+  }
+  get canWrite(): boolean {
+    return this.isTutor && this.sameSession() && this.loaded && this.detailLoaded &&
+      !!this.selectedUsuario?.elegible && this.usuarios.some(u => u.id === this.selectedUsuario?.id && u.elegible);
+  }
 
   ngOnInit(): void {
-    const current = this.auth.getCurrentUser();
-    const rol: UserRole = current?.rol ?? null;
-
-    this.isAdmin = rol === 'ADMIN';
-
-    if (rol === 'ADOPTANTE') {
-      this.tituloLista = 'Valoraciones de tutores';
-      this.endpointLista = `${API_URL}/perfiles-tutor/`;
-    } else if (rol === 'TUTOR') {
-      this.tituloLista = 'Valoraciones de adoptantes';
-      this.endpointLista = `${API_URL}/perfiles-adoptante/`;
-    } else {
-      this.tituloLista = 'Listado (solo lectura)';
-      this.endpointLista = `${API_URL}/perfiles-adoptante/`;
-    }
-
-    this.valoracionForm = this.fb.group({
-      puntuacion: [0, [Validators.required, Validators.min(1), Validators.max(5)]],
-      comentario: ['', [Validators.maxLength(280)]],
+    this.auth.currentUser$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
+      const key = this.sessionKey();
+      if (key === this.session && this.loaded) return;
+      if (key !== this.session) {
+        this.session = key;
+        this.usuarios = []; this.valoracionesUsuario = []; this.loaded = false;
+        this.resetDialog();
+      }
+      if (this.canRead && !this.busy) this.refresh();
     });
-
-    this.cargarUsuarios();
+    if (this.canRead && !this.busy && !this.loaded) { this.session = this.sessionKey(); this.refresh(); }
   }
 
-  get f() {
-    return this.valoracionForm.controls;
+  private sessionKey(): string {
+    const u = this.auth.getCurrentUser();
+    return this.canRead && u?.email ? `${u.rol}:${u.email}` : '';
+  }
+  private sameSession(): boolean { return !!this.session && this.session === this.sessionKey(); }
+  private normalize(s: string): string { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase(); }
+  private validId(id: number): boolean { return Number.isSafeInteger(id) && id > 0; }
+
+  private getAll<T>(endpoint: string): Observable<T[]> {
+    return defer(() => {
+      const base = new URL(endpoint);
+      const visited = new Set<string>();
+      const read = (next: string): Observable<T[]> => {
+        const url = new URL(next, base);
+        if (url.origin !== base.origin || url.pathname !== base.pathname || url.username || url.password || url.hash || visited.has(url.href) || visited.size >= 1000) throw new Error('Paginación inválida');
+        for (const [key, value] of base.searchParams.entries()) {
+          if (url.searchParams.getAll(key).length !== 1 || url.searchParams.get(key) !== value) throw new Error('Filtro de paginación inválido');
+        }
+        visited.add(url.href);
+        return this.http.get<T[] | Pagina<T>>(url.href).pipe(switchMap(r => {
+          if (Array.isArray(r)) return of(r);
+          if (!r || !Array.isArray(r.results) || (r.next !== null && typeof r.next !== 'string')) throw new Error('Respuesta inválida');
+          return r.next ? read(r.next).pipe(map(rows => [...r.results, ...rows])) : of(r.results);
+        }));
+      };
+      return read(endpoint);
+    });
   }
 
-  private cargarUsuarios(): void {
-    this.http.get<any>(this.endpointLista).subscribe({
-      next: (resp) => {
-        const results = resp?.results ?? resp;
-
-        this.usuarios = (results as any[]).map((item) => {
-          const user = item?.user || {};
-          const id = Number(user?.id ?? 0);
-
-          const nombres = String(user?.nombres ?? '').trim();
-          const apellidos = String(user?.apellidos ?? '').trim();
-          const email = String(user?.email ?? '').trim();
-
-          const username = String(user?.username ?? email).trim();
-          const displayName = `${nombres} ${apellidos}`.trim() + (email ? ` (${email})` : '');
-
-          const obj: any = {
-            id,
-            perfilId: Number(item?.id ?? 0),
-            username,
-            nombres,
-            apellidos,
-            email,
-            displayName,
-            promedio_puntuacion: 0,
-            total_valoraciones: 0,
-          };
-
-          obj.toString = () => displayName;
-          return obj as UsuarioCalificable;
-        });
-
-        this.cargarRanking();
+  refresh(): void {
+    if (!this.canRead || !this.sameSession() || this.busy || this.displayDialog) return;
+    const session = this.session;
+    this.loading = true; this.loaded = false; this.loadError = ''; this.usuarios = [];
+    forkJoin({
+      perfiles: this.getAll<PerfilApi>(`${this.api}/perfiles-adoptante/`),
+      ranking: this.getAll<RankingApi>(`${this.base}ranking/`),
+      aprobadas: this.isTutor ? this.getAll<SolicitudAdopcion>(`${this.api}/tutor/seguimientos/solicitudes/`) : of([] as SolicitudAdopcion[])
+    }).pipe(takeUntilDestroyed(this.destroyRef), finalize(() => { this.loading = false; })).subscribe({
+      next: ({ perfiles, ranking, aprobadas }) => {
+        if (session !== this.session || !this.sameSession()) return;
+        const elegibles = new Set(aprobadas.filter(s => s.estado === 'APROBADA').map(s => s.perfil_adoptante));
+        const stats = new Map(ranking.map(r => [r.usuario, r]));
+        const rows = new Map<number, UsuarioFila>();
+        for (const p of perfiles) {
+          if (!this.validId(p.id) || !this.validId(p.user.id)) continue;
+          const nombre = `${p.user.perfil_usuario.nombres} ${p.user.perfil_usuario.apellidos}`.trim();
+          const email = p.user.email;
+          const r = stats.get(p.user.id);
+          rows.set(p.user.id, { id: p.user.id, displayName: [nombre, email ? `(${email})` : ''].filter(Boolean).join(' ') || `Usuario #${p.user.id}`, promedio: r?.promedio_puntuacion ?? 0, total: r?.total_valoraciones ?? 0, elegible: this.isTutor && elegibles.has(p.id) });
+        }
+        this.usuarios = [...rows.values()].sort((a, b) => b.promedio - a.promedio || a.displayName.localeCompare(b.displayName));
+        this.loaded = true;
       },
-      error: (err) => console.error(err),
+      error: (e: unknown) => { if (session === this.session && this.sameSession()) this.loadError = this.errorText(e); }
     });
   }
 
-  private cargarRanking(): void {
-    this.http.get<any[]>(`${API_URL}/valoraciones/ranking/`).subscribe({
-      next: (ranking) => {
-        const map = new Map<number, { promedio: number; total: number }>();
-
-        (ranking || []).forEach((r: any) => {
-          const key = Number(r.usuario);
-          map.set(key, {
-            promedio: Number(r.promedio_puntuacion ?? 0),
-            total: Number(r.total_valoraciones ?? 0),
-          });
-        });
-
-        this.usuarios = this.usuarios.map((u) => {
-          const stats = map.get(Number(u.id));
-          const obj: any = {
-            ...u,
-            promedio_puntuacion: stats?.promedio ?? 0,
-            total_valoraciones: stats?.total ?? 0,
-          };
-          obj.toString = () => u.displayName;
-          return obj;
-        });
-
-        this.usuarios.sort((a, b) => (b.promedio_puntuacion || 0) - (a.promedio_puntuacion || 0));
-
-        if (this.searchValue) this.applyFilterFromSearchValue();
-        else this.filteredUsuarios = [...this.usuarios];
-      },
-      error: (err) => console.error(err),
-    });
-  }
-
-  buscarUsuario(event: any): void {
-    const q = String(event?.query ?? '').trim().toLowerCase();
-    if (!q) {
-      this.suggestions = [];
-      this.filteredUsuarios = [...this.usuarios];
-      return;
-    }
-    this.suggestions = this.usuarios.filter((u) => this.matchUsuario(u, q)).slice(0, 10);
-    this.filteredUsuarios = this.usuarios.filter((u) => this.matchUsuario(u, q));
-  }
-
-  onSelectUsuario(ev: any): void {
-    const u: UsuarioCalificable = ev?.value;
-    if (!u) return;
-    this.filteredUsuarios = [u];
-  }
-
-  onClearSearch(): void {
-    this.searchValue = null;
-    this.suggestions = [];
-    this.filteredUsuarios = [...this.usuarios];
-  }
-
-  applyFilterFromSearchValue(): void {
-    if (!this.searchValue) {
-      this.filteredUsuarios = [...this.usuarios];
-      return;
-    }
-    if (typeof this.searchValue === 'object') {
-      this.filteredUsuarios = [this.searchValue];
-      return;
-    }
-    const q = String(this.searchValue).trim().toLowerCase();
-    this.filteredUsuarios = this.usuarios.filter((u) => this.matchUsuario(u, q));
-  }
-
-  private matchUsuario(u: UsuarioCalificable, q: string): boolean {
-    return (
-      (u.nombres || '').toLowerCase().includes(q) ||
-      (u.apellidos || '').toLowerCase().includes(q) ||
-      (u.email || '').toLowerCase().includes(q) ||
-      (u.username || '').toLowerCase().includes(q)
-    );
-  }
-
-  abrirDetalle(u: UsuarioCalificable): void {
-    this.selectedUsuario = u;
+  abrirDetalle(row: UsuarioFila): void {
+    if (!this.canRead || !this.sameSession() || !this.loaded || this.busy || this.displayDialog) return;
+    const known = this.usuarios.find(u => u.id === row.id);
+    if (!known) return;
+    this.selectedUsuario = known;
     this.displayDialog = true;
-
-    this.stepIndex = this.isAdmin ? 1 : 0;
-    this.submitted = false;
-    this.savingValoracion = false;
-    this.valoracionForm.reset({ puntuacion: 0, comentario: '' });
-
-    this.cargarValoracionesUsuario(u.id);
+    this.loadDetail();
   }
 
-  private cargarValoracionesUsuario(id: number): void {
-    this.http.get<any>(`${API_URL}/valoraciones/?usuario=${id}`).subscribe({
-      next: (resp) => {
-        this.valoracionesUsuario = resp?.results ?? resp;
+  loadDetail(): void {
+    const id = this.selectedUsuario?.id;
+    if (!id || !this.canRead || !this.sameSession() || this.busy || !this.displayDialog) return;
+    const session = this.session;
+    this.detailLoading = true; this.detailLoaded = false; this.detailError = ''; this.valoracionesUsuario = [];
+    this.form.reset({ puntuacion: null, comentario: '' });
+    this.getAll<ValoracionApi>(`${this.base}?usuario=${id}`).pipe(takeUntilDestroyed(this.destroyRef), finalize(() => { this.detailLoading = false; })).subscribe({
+      next: rows => {
+        if (session !== this.session || !this.sameSession() || this.selectedUsuario?.id !== id) return;
+        this.valoracionesUsuario = rows.filter(v => v.usuario === id && v.usuario_id === id);
+        this.detailLoaded = true;
+        const propia = this.propia;
+        if (propia) this.form.reset({ puntuacion: propia.puntuacion, comentario: propia.comentario ?? '' });
       },
-      error: (err) => console.error(err),
+      error: (e: unknown) => { if (session === this.session && this.sameSession()) this.detailError = this.errorText(e); }
     });
   }
 
-  irA(step: number): void {
-    if (this.isAdmin && step === 0) return;
-    this.stepIndex = step;
+  cerrarDetalle(): void { if (!this.busy) this.resetDialog(); }
+  private resetDialog(): void {
+    this.displayDialog = false; this.selectedUsuario = null; this.valoracionesUsuario = [];
+    this.detailLoaded = false; this.detailError = ''; this.form.reset({ puntuacion: null, comentario: '' });
   }
 
   guardarValoracion(): void {
-    if (this.isAdmin) return;
-    if (!this.selectedUsuario) return;
-
-    this.submitted = true;
-    if (this.valoracionForm.invalid) {
-      this.messageService.add({
-        severity: 'warn',
-        summary: 'Revisa el formulario',
-        detail: 'La puntuación es obligatoria (mínimo 1 estrella).',
-      });
-      return;
-    }
-
-    const payload = {
-      usuario: this.selectedUsuario.id,
-      puntuacion: Number(this.valoracionForm.value.puntuacion),
-      comentario: this.valoracionForm.value.comentario?.trim() || null,
-    };
-
-    this.savingValoracion = true;
-
-    this.http.post(`${API_URL}/valoraciones/`, payload, { observe: 'response' }).subscribe({
-      next: (res: HttpResponse<any>) => {
-        this.savingValoracion = false;
-
-        const actualizado = res.status === 200;
-
-        this.messageService.add({
-          severity: 'success',
-          summary: actualizado ? 'Actualizado' : 'Éxito',
-          detail: actualizado
-            ? 'Tu valoración anterior fue actualizada correctamente.'
-            : 'Valoración registrada correctamente.',
-        });
-
-        this.cargarValoracionesUsuario(this.selectedUsuario!.id);
-        this.cargarRanking();
-
-        this.submitted = false;
-        this.valoracionForm.reset({ puntuacion: 0, comentario: '' });
-        this.stepIndex = 1;
+    const target = this.selectedUsuario;
+    if (!target || !this.canWrite || !this.displayDialog || this.busy || !this.validId(target.id)) return;
+    this.form.markAllAsTouched();
+    const { puntuacion, comentario } = this.form.getRawValue();
+    if (this.form.invalid || puntuacion === null || !Number.isInteger(puntuacion) || puntuacion < 1 || puntuacion > 5) return;
+    const previous = this.propia;
+    const payload = { puntuacion, comentario: comentario.trim() || null };
+    const request = previous
+      ? this.http.patch<ValoracionApi>(`${this.base}${previous.id}/`, payload)
+      : this.http.post<ValoracionApi>(this.base, { usuario: target.id, ...payload });
+    const session = this.session;
+    this.saving = true; this.form.disable();
+    request.pipe(takeUntilDestroyed(this.destroyRef), finalize(() => { this.saving = false; this.form.enable(); })).subscribe({
+      next: () => {
+        if (session !== this.session || !this.sameSession()) return;
+        this.msg.add({ severity: 'success', summary: 'Valoraciones', detail: previous ? 'Valoración actualizada.' : 'Valoración registrada.' });
+        this.resetDialog(); this.saving = false; this.refresh();
       },
-      error: (err: HttpErrorResponse) => {
-        this.savingValoracion = false;
-
-        const msg =
-          (err?.error && typeof err.error === 'object' && (err.error.detail || err.error.non_field_errors?.[0])) ||
-          null;
-
-        this.messageService.add({
-          severity: 'error',
-          summary: 'No se pudo guardar',
-          detail: msg || 'Ocurrió un error al registrar la valoración. Intenta nuevamente.',
-        });
-      },
+      error: (e: unknown) => {
+        if (session === this.session && this.sameSession()) this.msg.add({ severity: 'error', summary: 'No se pudo guardar', detail: this.errorText(e) });
+      }
     });
+  }
+
+  private errorText(e: unknown): string {
+    if (e instanceof HttpErrorResponse) {
+      switch (e.status) {
+        case 0: return 'No se pudo conectar al servidor.';
+        case 400: case 409: return 'Datos rechazados. Comprueba la adopción aprobada y si ya existe una valoración; actualiza la lista antes de reintentar.';
+        case 401: return 'La sesión expiró. Inicia sesión nuevamente.';
+        case 403: return 'No tienes autorización para esta operación.';
+        case 404: return 'El registro no está disponible.';
+        case 429: return 'Demasiadas solicitudes. Intenta más tarde.';
+      }
+    }
+    return 'No se pudo completar la operación.';
   }
 }

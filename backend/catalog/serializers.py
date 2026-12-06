@@ -1,1376 +1,1162 @@
-# catalog/serializers.py
-from __future__ import annotations
+"""Serializers para models_snouty_consolidado.py. Las vistas deben filtrar objetos y
+aplicar permisos también en GET/DELETE y acciones personalizadas.
+"""
+from decimal import Decimal, InvalidOperation
+import logging
 
-from urllib.parse import urlparse
-
-import boto3
-from django.conf import settings
+from PIL import Image, UnidentifiedImageError
+from botocore.exceptions import BotoCoreError, ClientError
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import AbstractBaseUser
-from django.db import transaction
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as ModelValidationError
+from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied, NotAuthenticated, APIException
 
 from .models import (
-    Especie,
-    Raza,
-    Mascota,
-    FotoMascota,
-    HistorialMedico,
-    CartillaMedica,
-    Vacuna,
-    SolicitudAdopcion,
-    Notificacion,
-    Valoracion,
-    PerfilTutor,
-    PerfilAdoptante,
-    SeguimientoConfig,
-    SeguimientoSolicitud,
+    Administrador, PerfilTutor, PerfilAdoptante, Especie, Raza, Mascota,
+    FotoMascota, CartillaMedica, HistorialMedico, Vacuna, EsquemaVacunacion,
+    DetalleEsquema, EsquemaMascota, HistorialVacunacion, SolicitudAdopcion,
+    SeguimientoConfig, SeguimientoSolicitud, Notificacion, Valoracion,
+    upload_private_file, signed_url, normalized_text,
 )
 
+from .utils_seguimiento import next_followup
+
 UserModel = get_user_model()
+logger = logging.getLogger(__name__)
+MAX_FILE = 5 * 1024 * 1024
+MAX_PIXELS = 20_000_000
+FREQUENCIES = {'QUINCENAL': 15, 'MENSUAL': 30, 'TRIMESTRAL': 90}
 
 
-# ============================================================
-# HELPERS DE ROL / AUTH / OWNERSHIP
-# ============================================================
-def _get_user(request) -> AbstractBaseUser | None:
-    return getattr(request, "user", None)
+class StorageUnavailable(APIException):
+    status_code = 503
+    default_detail = 'No se pudo completar la operación de almacenamiento. Intente nuevamente.'
+    default_code = 'storage_unavailable'
 
 
-def _get_rol(request) -> str:
-    u = _get_user(request)
-    if u and getattr(u, "is_authenticated", False):
-        return (getattr(u, "rol", "") or "").upper().strip()
-    return ""
+def _get_user(request):
+    return getattr(request, 'user', None)
 
 
-def _require_auth(request) -> AbstractBaseUser:
-    u = _get_user(request)
-    if not u or not getattr(u, "is_authenticated", False):
-        raise serializers.ValidationError("No autenticado.")
-    return u
+def _get_rol(request):
+    user = _get_user(request)
+    return getattr(user, 'rol', '') if user and user.is_authenticated and user.is_active else ''
 
 
-def _require_tutor_profile(user: AbstractBaseUser) -> PerfilTutor:
+def _require_auth(request):
+    user = _get_user(request)
+    if not user or not user.is_authenticated or not user.is_active:
+        raise NotAuthenticated('Autenticación requerida.')
+    return user
+
+
+def require_role(serializer, *roles):
+    user = _require_auth(serializer.context.get('request'))
+    if user.rol not in roles:
+        raise PermissionDenied('No tiene permiso para esta operación.')
+    return user
+
+
+def _require_tutor_profile(user):
     try:
         return user.perfil_tutor
-    except Exception:
-        raise serializers.ValidationError("El usuario no tiene perfil de tutor.")
+    except PerfilTutor.DoesNotExist as exc:
+        raise PermissionDenied('El usuario no tiene perfil de tutor.') from exc
 
 
-def _require_adoptante_profile(user: AbstractBaseUser) -> PerfilAdoptante:
+def _require_adoptante_profile(user):
     try:
         return user.perfil_adoptante
-    except Exception:
-        raise serializers.ValidationError("El usuario no tiene perfil de adoptante.")
-
-def _mascota_is_from_tutor(mascota: Mascota, tutor_user: AbstractBaseUser) -> bool:
-    return bool(mascota and mascota.perfil_tutor and mascota.perfil_tutor.user_id == tutor_user.id)
+    except PerfilAdoptante.DoesNotExist as exc:
+        raise PermissionDenied('El usuario no tiene perfil de adoptante.') from exc
 
 
-def _cartilla_is_from_tutor(cartilla: CartillaMedica, tutor_user: AbstractBaseUser) -> bool:
-    return bool(cartilla and cartilla.mascota and _mascota_is_from_tutor(cartilla.mascota, tutor_user))
+def _mascota_is_from_tutor(mascota, user):
+    return bool(mascota and user and mascota.perfil_tutor.user_id == user.pk)
 
 
-def _solicitud_is_from_tutor(solicitud: SolicitudAdopcion, tutor_user: AbstractBaseUser) -> bool:
-    return bool(solicitud and solicitud.mascota and _mascota_is_from_tutor(solicitud.mascota, tutor_user))
+def _cartilla_is_from_tutor(cartilla, user):
+    return _mascota_is_from_tutor(cartilla.mascota, user)
 
 
-def _solicitud_is_from_adoptante(solicitud: SolicitudAdopcion, adoptante_user: AbstractBaseUser) -> bool:
-    return bool(
-        solicitud
-        and solicitud.perfil_adoptante
-        and solicitud.perfil_adoptante.user_id == adoptante_user.id
-    )
+def _solicitud_is_from_tutor(solicitud, user):
+    return _mascota_is_from_tutor(solicitud.mascota, user)
 
 
-# ============================================================
-# REGISTRO (TUTOR / ADOPTANTE)
-# ============================================================
-class RegistroUsuarioSerializer(serializers.Serializer):
-    email = serializers.EmailField()
-    password = serializers.CharField(write_only=True, min_length=6)
+def _solicitud_is_from_adoptante(solicitud, user):
+    return solicitud.perfil_adoptante.user_id == user.pk
 
-    rol = serializers.ChoiceField(choices=["TUTOR", "ADOPTANTE"])
 
-    nombres = serializers.CharField()
-    apellidos = serializers.CharField()
-    telefono = serializers.CharField()
+def can_read_mascota(request, mascota):
+    role = _get_rol(request)
+    if role == 'ADMIN':
+        return True
+    if role == 'TUTOR':
+        return _mascota_is_from_tutor(mascota, request.user)
+    if role == 'ADOPTANTE':
+        return mascota.estado == 'DISPONIBLE' or mascota.solicitudes.filter(
+            perfil_adoptante__user_id=request.user.pk, estado='APROBADA').exists()
+    return False
 
-    foto_perfil_file = serializers.ImageField(required=True)
 
-    # tutor
-    nit = serializers.CharField(required=False, allow_blank=True)
+def can_read_solicitud(request, solicitud):
+    role = _get_rol(request)
+    return role == 'ADMIN' or (role == 'TUTOR' and _solicitud_is_from_tutor(solicitud, request.user)) or (
+        role == 'ADOPTANTE' and _solicitud_is_from_adoptante(solicitud, request.user))
 
-    # adoptante (datos)
-    ci = serializers.CharField(required=False, allow_blank=True)
-    tiene_patio = serializers.BooleanField(required=False, default=False)
 
-    ocupacion = serializers.CharField(required=False, allow_blank=True)
-    direccion = serializers.CharField(required=False, allow_blank=True)
-    edad = serializers.IntegerField(required=False, allow_null=True)
-    sexo = serializers.ChoiceField(choices=["M", "F", "O"], required=False, allow_null=True)
+def can_read_documents(request, profile):
+    role = _get_rol(request)
+    if not role:
+        return False
+    if role == 'ADMIN' or profile.user_id == request.user.pk:
+        return True
+    return role == 'TUTOR' and profile.solicitudes.filter(mascota__perfil_tutor__user_id=request.user.pk).exists()
 
-    # adoptante (archivos)
-    ci_file = serializers.FileField(required=False)
-    garante_file = serializers.FileField(required=False)
-    recibo_luz_file = serializers.FileField(required=False)  # ✅ recibo luz
-    fachada_file = serializers.FileField(required=False)
-    domicilio_file = serializers.FileField(required=False)
-    croquis_file = serializers.FileField(required=False)
+
+def can_read_profile(request, profile):
+    role = _get_rol(request)
+    return bool(role and (role in ('ADMIN', 'TUTOR') or profile.user_id == request.user.pk))
+
+
+def can_read_user(request, user):
+    role = _get_rol(request)
+    return bool(role and (role == 'ADMIN' or request.user.pk == user.pk or
+                          (role == 'TUTOR' and user.rol == 'ADOPTANTE')))
+
+
+def checked_url(reference, allowed):
+    if not allowed or not reference:
+        return None
+    try:
+        return signed_url(reference)
+    except ModelValidationError:
+        # Legacy public URLs must be migrated, never returned as a fallback.
+        return None
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning('No se pudo firmar una referencia S3.')
+        raise StorageUnavailable() from exc
+
+
+def validate_upload(file, *, image_only=False):
+    if not 0 < file.size <= MAX_FILE:
+        raise serializers.ValidationError('El archivo debe pesar entre 1 byte y 5 MB.')
+    try:
+        file.seek(0)
+        header = file.read(8)
+        file.seek(0)
+        if not image_only and header.startswith(b'%PDF-'):
+            # Validación básica de firma, no equivale a un análisis antimalware.
+            return 'application/pdf'
+        with Image.open(file) as img:
+            formats = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}
+            mime = formats.get(img.format)
+            if not mime or img.width * img.height > MAX_PIXELS:
+                raise serializers.ValidationError('Formato de imagen o dimensiones no admitidos.')
+            img.verify()
+        file.seek(0)
+        with Image.open(file) as img:
+            img.load()
+        return mime
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise serializers.ValidationError('El contenido del archivo no es una imagen admitida.') from exc
+    finally:
+        file.seek(0)
+
+
+def upload(file, folder, *, scope_id=None, image_only=False):
+    mime = validate_upload(file, image_only=image_only)
+    return upload_private_file(file, folder=folder, content_type=mime, scope_id=scope_id)
+
+
+def model_error(exc):
+    return serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
+
+
+class SafeSaveMixin:
+    def save(self, **kwargs):
+        try:
+            with transaction.atomic():
+                return super().save(**kwargs)
+        except ModelValidationError as exc:
+            raise model_error(exc) from exc
+        except IntegrityError as exc:
+            raise serializers.ValidationError('Conflicto de integridad o registro duplicado.') from exc
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning('Fallo de almacenamiento durante una operación de escritura.')
+            raise StorageUnavailable() from exc
+
+
+class SafeModelSerializer(SafeSaveMixin, serializers.ModelSerializer):
+    pass
+
+
+class AdminWriteSerializer(SafeModelSerializer):
+    def validate(self, attrs):
+        require_role(self, 'ADMIN')
+        return super().validate(attrs)
+
+
+class ReadOnlySerializer(SafeModelSerializer):
+    def validate(self, attrs):
+        raise PermissionDenied('Este recurso solo se consulta mediante esta API.')
+
+
+def age_years(birth):
+    if not birth:
+        return None
+    today = timezone.localdate()
+    return today.year - birth.year - ((today.month, today.day) < (birth.month, birth.day))
+
+
+class CompatibleDateTimeField(serializers.DateTimeField):
+    """Acepta YYYY-MM-DD del frontend anterior; usa medianoche local."""
+    def to_internal_value(self, value):
+        if isinstance(value, str) and len(value) == 10:
+            value += 'T00:00:00'
+        return super().to_internal_value(value)
+
+
+class FrequencyField(serializers.ChoiceField):
+    def __init__(self, **kwargs):
+        super().__init__(choices=list(FREQUENCIES.values()), **kwargs)
+
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = FREQUENCIES.get(data.upper(), data)
+        return super().to_internal_value(data)
+
+
+class RegistroUsuarioSerializer(SafeSaveMixin, serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(write_only=True, min_length=8, max_length=128, trim_whitespace=False)
+    rol = serializers.ChoiceField(choices=['TUTOR', 'ADOPTANTE'])
+    nombres = serializers.CharField(max_length=100)
+    apellidos = serializers.CharField(max_length=100)
+    telefono = serializers.CharField(max_length=20)
+    foto_perfil_file = serializers.FileField(write_only=True)
+    nit = serializers.CharField(max_length=200, required=False, allow_blank=True)
+    ci = serializers.CharField(max_length=20, required=False)
+    tiene_patio = serializers.BooleanField(required=False)
+    ocupacion = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    direccion = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    fecha_nacimiento = serializers.DateField(required=False, allow_null=True)
+    sexo = serializers.ChoiceField(choices=['M', 'F', 'O'], required=False, allow_null=True)
+    ci_file = serializers.FileField(required=False, write_only=True)
+    recibo_luz_file = serializers.FileField(required=False, write_only=True)
+    domicilio_file = serializers.FileField(required=False, write_only=True)
+    croquis_file = serializers.FileField(required=False, write_only=True)
+    # Campos antiguos: no descartar documentos ni inventar fechas de nacimiento.
+    garante_file = serializers.FileField(required=False, write_only=True)
+    fachada_file = serializers.FileField(required=False, write_only=True)
+    edad = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=120, write_only=True)
 
     def validate(self, attrs):
-        email = (attrs.get("email") or "").strip().lower()
-        attrs["email"] = email
-
-        if UserModel.objects.filter(email=email).exists():
-            raise serializers.ValidationError({"email": "Ya hay un usuario con este correo."})
-
-        rol = attrs.get("rol")
-
-        if rol == "ADOPTANTE":
-            if not attrs.get("ci"):
-                raise serializers.ValidationError({"ci": "CI es requerido para adoptantes."})
-
-            if not attrs.get("recibo_luz_file"):
-                raise serializers.ValidationError(
-                    {"recibo_luz_file": "El recibo de luz es obligatorio para adoptantes."}
-                )
-
-            edad = attrs.get("edad", None)
-            if edad is not None:
-                try:
-                    edad_int = int(edad)
-                except Exception:
-                    raise serializers.ValidationError({"edad": "Edad inválida."})
-                if edad_int < 0 or edad_int > 120:
-                    raise serializers.ValidationError({"edad": "Edad fuera de rango (0-120)."})
-                attrs["edad"] = edad_int
-
+        attrs['email'] = attrs['email'].strip().lower()
+        if UserModel.objects.filter(email__iexact=attrs['email']).exists():
+            raise serializers.ValidationError({'email': 'El correo ya está registrado.'})
+        candidate = UserModel(email=attrs['email'], nombres=attrs['nombres'], apellidos=attrs['apellidos'])
+        try:
+            validate_password(attrs['password'], candidate)
+        except ModelValidationError as exc:
+            raise serializers.ValidationError({'password': exc.messages}) from exc
+        validate_upload(attrs['foto_perfil_file'], image_only=True)
+        if attrs.get('garante_file') or attrs.get('fachada_file'):
+            raise serializers.ValidationError('El modelo vigente no tiene campos para garante ni fachada. No se descartarán estos documentos.')
+        if attrs['rol'] == 'ADOPTANTE':
+            ci = normalized_text(attrs.get('ci')).replace(' ', '').upper()
+            if not ci:
+                raise serializers.ValidationError({'ci': 'CI obligatorio.'})
+            if PerfilAdoptante.objects.filter(ci=ci).exists():
+                raise serializers.ValidationError({'ci': 'CI ya registrado.'})
+            attrs['ci'] = ci
+            errors = {}
+            for key in ('ocupacion', 'direccion'):
+                value = normalized_text(attrs.get(key))
+                if not value:
+                    errors[key] = 'Este campo es obligatorio.'
+                else:
+                    attrs[key] = value
+            if 'tiene_patio' not in self.initial_data or attrs.get('tiene_patio') is None:
+                errors['tiene_patio'] = 'Seleccione Sí o No.'
+            birth = attrs.get('fecha_nacimiento')
+            if not birth:
+                errors['fecha_nacimiento'] = 'La fecha de nacimiento es obligatoria.'
+            elif birth > timezone.localdate():
+                errors['fecha_nacimiento'] = 'Fecha futura no permitida.'
+            if attrs.get('edad') is not None and (not birth or age_years(birth) != attrs['edad']):
+                errors['fecha_nacimiento'] = 'Indique la fecha de nacimiento real, coherente con la edad.'
+            if not attrs.get('sexo'):
+                errors['sexo'] = 'Seleccione el sexo.'
+            for key in ('ci_file', 'recibo_luz_file', 'domicilio_file', 'croquis_file'):
+                if not attrs.get(key):
+                    errors[key] = 'Este documento es obligatorio.'
+                else:
+                    try:
+                        validate_upload(attrs[key])
+                    except serializers.ValidationError as exc:
+                        errors[key] = exc.detail
+            if errors:
+                raise serializers.ValidationError(errors)
+        elif any(attrs.get(k) for k in ('ci_file','recibo_luz_file','domicilio_file','croquis_file','ci')):
+            raise serializers.ValidationError('Los documentos de adoptante no corresponden a un tutor.')
         return attrs
 
-    @transaction.atomic
-    def create(self, validated_data):
-        rol = validated_data["rol"]
-
-        foto_perfil_file = validated_data.pop("foto_perfil_file")
-
-        # tutor
-        nit = validated_data.pop("nit", "")
-
-        # adoptante (datos)
-        ci = validated_data.pop("ci", "")
-        tiene_patio = validated_data.pop("tiene_patio", False)
-
-        ocupacion = validated_data.pop("ocupacion", "")
-        direccion = validated_data.pop("direccion", "")
-        edad = validated_data.pop("edad", None)
-        sexo = validated_data.pop("sexo", None)
-
-        # adoptante (archivos)
-        ci_file = validated_data.pop("ci_file", None)
-        garante_file = validated_data.pop("garante_file", None)
-        recibo_luz_file = validated_data.pop("recibo_luz_file", None)
-        fachada_file = validated_data.pop("fachada_file", None)
-        domicilio_file = validated_data.pop("domicilio_file", None)
-        croquis_file = validated_data.pop("croquis_file", None)
-
-        user = UserModel.objects.create_user(
-            email=validated_data["email"],
-            password=validated_data["password"],
-            rol=rol,
-            nombres=validated_data["nombres"],
-            apellidos=validated_data["apellidos"],
-            telefono=validated_data["telefono"],
-            foto_perfil_s3="",
-            foto_perfil_file=foto_perfil_file,
-            is_active=True,
-        )
-        user.save()
-
-        if rol == "TUTOR":
-            PerfilTutor.objects.create(user=user, nit=nit)
+    def create(self, data):
+        reference = upload(data.pop('foto_perfil_file'), 'perfiles', image_only=True)
+        user = UserModel.objects.create_user(**{k: data[k] for k in ('email','password','rol','nombres','apellidos','telefono')}, foto_perfil_s3=reference)
+        if user.rol == 'TUTOR':
+            PerfilTutor.objects.create(user=user, nit=data.get('nit',''))
         else:
-            pa = PerfilAdoptante(
-                user=user,
-                ci=ci,
-                tiene_patio=bool(tiene_patio),
-                ocupacion=ocupacion or "",
-                direccion=direccion or "",
-                edad=edad,
-                sexo=sexo,
-                foto_ci_s3="",
-                foto_garante_s3="",
-                foto_recibo_luz_s3="",
-                foto_fachada_s3="",
-                foto_domicilio_s3="",
-                foto_croquis_s3="",
-                ci_file=ci_file,
-                garante_file=garante_file,
-                recibo_luz_file=recibo_luz_file,
-                fachada_file=fachada_file,
-                domicilio_file=domicilio_file,
-                croquis_file=croquis_file,
-            )
-            pa.save()
-
+            profile = {k: data[k] for k in ('ci','tiene_patio','ocupacion','direccion','fecha_nacimiento','sexo') if k in data}
+            for name, field in {'ci_file':'foto_ci_s3','recibo_luz_file':'foto_recibo_luz_s3','domicilio_file':'foto_domicilio_s3','croquis_file':'foto_croquis_s3'}.items():
+                if data.get(name):
+                    profile[field] = upload(data[name], 'adoptantes')
+            PerfilAdoptante.objects.create(user=user, **profile)
         return user
 
+    def to_representation(self, user):
+        # El registro público no devuelve documentos sensibles ni referencias internas.
+        return {k: getattr(user,k) for k in ('id','email','rol','nombres','apellidos','telefono','is_active')}
+
+
+class UsuarioSerializer(SafeModelSerializer):
+    foto_perfil_file = serializers.FileField(write_only=True, required=False)
+    foto_perfil_s3 = serializers.SerializerMethodField()
+    nit = serializers.CharField(source='perfil_tutor.nit', read_only=True, default=None)
+    class Meta:
+        model = UserModel
+        fields = ('id','email','rol','nombres','apellidos','telefono','foto_perfil_s3','foto_perfil_file','is_active','is_staff','date_joined','nit')
+        read_only_fields = ('id','rol','is_staff','date_joined')
+
+    def get_foto_perfil_s3(self, obj):
+        request = self.context.get('request')
+        role = _get_rol(request)
+        return checked_url(obj.foto_perfil_s3, bool(role and (role == 'ADMIN' or request.user.pk == obj.pk)))
+
+    def validate(self, attrs):
+        user = require_role(self, 'ADMIN','TUTOR','ADOPTANTE')
+        if self.instance is None:
+            raise PermissionDenied('Utilice el registro autorizado de usuarios.')
+        owner = self.instance.pk == user.pk
+        if not owner and user.rol != 'ADMIN':
+            raise PermissionDenied('Solo puede editar su cuenta.')
+        if 'foto_perfil_file' in attrs and not owner:
+            raise PermissionDenied('Solo el propietario puede cambiar su foto.')
+        if 'is_active' in attrs and user.rol != 'ADMIN':
+            raise PermissionDenied('Solo el administrador puede cambiar el estado de la cuenta.')
+        if any(k in self.initial_data for k in ('rol','is_staff','is_superuser','password','groups','user_permissions')):
+            raise PermissionDenied('No se permite modificar credenciales o privilegios mediante este recurso.')
+        if not owner and set(attrs) - {'is_active'}:
+            raise PermissionDenied('El administrador solo puede activar o desactivar cuentas ajenas.')
+        if 'email' in attrs:
+            attrs['email'] = attrs['email'].strip().lower()
+        return attrs
+
+    def update(self, instance, data):
+        if 'is_active' in data:
+            # Bloquear administradores en orden estable antes de contar los activos.
+            admins = list(UserModel.objects.select_for_update().filter(rol='ADMIN').order_by('pk'))
+            instance = UserModel.objects.select_for_update().get(pk=instance.pk)
+            if instance.rol == 'ADMIN' and instance.is_active and not data['is_active'] and sum(u.is_active for u in admins) <= 1:
+                raise serializers.ValidationError('No se puede desactivar al último administrador activo.')
+        else:
+            instance = UserModel.objects.select_for_update().get(pk=instance.pk)
+        file = data.pop('foto_perfil_file', None)
+        if file:
+            data['foto_perfil_s3'] = upload(file, 'perfiles', image_only=True)
+        return super().update(instance, data)
+
     def to_representation(self, instance):
-        data = {
-            "id": instance.id,
-            "email": instance.email,
-            "rol": instance.rol,
-            "nombres": instance.nombres,
-            "apellidos": instance.apellidos,
-            "telefono": instance.telefono,
-            "foto_perfil_s3": instance.foto_perfil_s3,
-            "is_active": instance.is_active,
-        }
-
-        if hasattr(instance, "perfil_tutor") and instance.perfil_tutor:
-            data["perfil_tutor"] = {"id": instance.perfil_tutor.id, "nit": instance.perfil_tutor.nit}
-
-        if hasattr(instance, "perfil_adoptante") and instance.perfil_adoptante:
-            pa = instance.perfil_adoptante
-            data["perfil_adoptante"] = {
-                "id": pa.id,
-                "ci": pa.ci,
-                "tiene_patio": pa.tiene_patio,
-                "ocupacion": pa.ocupacion,
-                "direccion": pa.direccion,
-                "edad": pa.edad,
-                "sexo": pa.sexo,
-                "foto_ci_s3": pa.foto_ci_s3,
-                "foto_garante_s3": pa.foto_garante_s3,
-                "foto_recibo_luz_s3": getattr(pa, "foto_recibo_luz_s3", ""),
-                "foto_fachada_s3": pa.foto_fachada_s3,
-                "foto_domicilio_s3": pa.foto_domicilio_s3,
-                "foto_croquis_s3": pa.foto_croquis_s3,
-                "ci_url": getattr(pa, "ci_url", None),
-                "garante_url": getattr(pa, "garante_url", None),
-                "recibo_luz_url": getattr(pa, "recibo_luz_url", None),
-                "fachada_url": getattr(pa, "fachada_url", None),
-                "domicilio_url": getattr(pa, "domicilio_url", None),
-                "croquis_url": getattr(pa, "croquis_url", None),
-            }
-
+        request = self.context.get('request')
+        if not can_read_user(request, instance):
+            raise PermissionDenied('Usuario no autorizado.')
+        data = super().to_representation(instance)
+        role = _get_rol(request)
+        if role != 'ADMIN' and request.user.pk != instance.pk:
+            for key in ('is_staff','nit','date_joined'):
+                data.pop(key, None)
+        try:
+            profile = instance.perfil_adoptante
+        except PerfilAdoptante.DoesNotExist:
+            return data
+        if can_read_profile(request, profile):
+            data.update({k:getattr(profile,k) for k in ('tiene_patio','ocupacion','fecha_nacimiento','sexo')})
+            data['edad'] = age_years(profile.fecha_nacimiento)
+            if can_read_documents(request, profile):
+                data.update(ci=profile.ci, direccion=profile.direccion)
+                for key in ('foto_ci_s3','foto_recibo_luz_s3','foto_domicilio_s3','foto_croquis_s3'):
+                    data[key] = checked_url(getattr(profile,key), True)
         return data
 
 
-# ============================================================
-# USUARIO
-# Foto perfil: SOLO dueño (ni admin cambia foto ajena)
-# ============================================================
-class UsuarioSerializer(serializers.ModelSerializer):
-    foto_perfil_file = serializers.ImageField(required=False, allow_null=True, write_only=True)
-
-    nit = serializers.CharField(source="perfil_tutor.nit", read_only=True)
-
-    ci = serializers.CharField(source="perfil_adoptante.ci", read_only=True)
-    tiene_patio = serializers.BooleanField(source="perfil_adoptante.tiene_patio", read_only=True)
-    ocupacion = serializers.CharField(source="perfil_adoptante.ocupacion", read_only=True)
-    direccion = serializers.CharField(source="perfil_adoptante.direccion", read_only=True)
-    edad = serializers.IntegerField(source="perfil_adoptante.edad", read_only=True)
-    sexo = serializers.CharField(source="perfil_adoptante.sexo", read_only=True)
-
-    foto_ci_s3 = serializers.CharField(source="perfil_adoptante.foto_ci_s3", read_only=True)
-    foto_garante_s3 = serializers.CharField(source="perfil_adoptante.foto_garante_s3", read_only=True)
-    foto_recibo_luz_s3 = serializers.CharField(source="perfil_adoptante.foto_recibo_luz_s3", read_only=True)
-    foto_fachada_s3 = serializers.CharField(source="perfil_adoptante.foto_fachada_s3", read_only=True)
-    foto_domicilio_s3 = serializers.CharField(source="perfil_adoptante.foto_domicilio_s3", read_only=True)
-    foto_croquis_s3 = serializers.CharField(source="perfil_adoptante.foto_croquis_s3", read_only=True)
-
+class EspecieSerializer(AdminWriteSerializer):
     class Meta:
-        model = UserModel
-        fields = [
-            "id",
-            "email",
-            "rol",
-            "nombres",
-            "apellidos",
-            "telefono",
-            "foto_perfil_s3",
-            "foto_perfil_file",
-            "is_active",
-            "is_staff",
-            "date_joined",
-            "nit",
-            "ci",
-            "tiene_patio",
-            "ocupacion",
-            "direccion",
-            "edad",
-            "sexo",
-            "foto_ci_s3",
-            "foto_garante_s3",
-            "foto_recibo_luz_s3",
-            "foto_fachada_s3",
-            "foto_domicilio_s3",
-            "foto_croquis_s3",
-        ]
-        read_only_fields = ["id", "date_joined", "foto_perfil_s3"]
+        model = Especie
+        fields = ('id','nombre')
+
+    def validate_nombre(self, value):
+        return normalized_text(value)
+
+
+    def to_representation(self, instance):
+        require_role(self, 'ADMIN')
+        return super().to_representation(instance)
+
+
+
+class RazaSerializer(AdminWriteSerializer):
+    especie_id = serializers.PrimaryKeyRelatedField(source='especie', queryset=Especie.objects.all())
+    class Meta:
+        model = Raza
+        fields = ('id','especie_id','nombre')
+
+    def validate_nombre(self, value):
+        return normalized_text(value)
+
+
+    def to_representation(self, instance):
+        require_role(self, 'ADMIN')
+        return super().to_representation(instance)
+
+
+
+class FotoMascotaSerializer(SafeModelSerializer):
+    mascota_id = serializers.PrimaryKeyRelatedField(source='mascota', queryset=Mascota.objects.all())
+    imagen = serializers.FileField(write_only=True, required=False)
+    imagen_url = serializers.SerializerMethodField()
+    s3_url = serializers.SerializerMethodField()
+    fecha = CompatibleDateTimeField(required=False)
+    class Meta:
+        model = FotoMascota
+        fields = ('id','mascota_id','imagen','s3_url','imagen_url','fecha')
+
+    def get_imagen_url(self, obj):
+        return checked_url(obj.s3_url, can_read_mascota(self.context.get('request'), obj.mascota))
+
+    def get_s3_url(self, obj):
+        return None  # Alias completado en to_representation.
+
+    def to_representation(self, instance):
+        if not can_read_mascota(self.context.get('request'), instance.mascota):
+            raise PermissionDenied('Fotografía no autorizada.')
+        data = super().to_representation(instance)
+        data['s3_url'] = data['imagen_url']
+        return data
 
     def validate(self, attrs):
-        request = self.context.get("request")
-        auth_user = _require_auth(request)
-        rol = _get_rol(request)
-
-        # ✅ SOLO el dueño cambia su foto (ni admin)
-        if "foto_perfil_file" in attrs:
-            if self.instance and self.instance.id != auth_user.id:
-                raise serializers.ValidationError(
-                    {"foto_perfil_file": "Solo el dueño puede editar su propia foto."}
-                )
-
-        # ✅ NO-ADMIN: solo edita su propio usuario + no toca rol/activo/staff
-        if rol != "ADMIN":
-            if self.instance and self.instance.id != auth_user.id:
-                raise serializers.ValidationError("Solo puedes editar tu propio usuario.")
-            for f in ("rol", "is_active", "is_staff"):
-                if f in attrs:
-                    raise serializers.ValidationError({f: "No puedes modificar este campo."})
-
+        user = require_role(self, 'TUTOR')
+        pet = attrs.get('mascota', getattr(self.instance,'mascota',None))
+        if not _mascota_is_from_tutor(pet,user):
+            raise PermissionDenied('La mascota no pertenece al tutor.')
+        if self.instance and pet.pk != self.instance.mascota_id:
+            raise serializers.ValidationError('No se puede cambiar la mascota de una foto.')
+        if not self.instance and not attrs.get('imagen'):
+            raise serializers.ValidationError({'imagen':'La imagen es obligatoria.'})
         return attrs
 
-    def update(self, instance, validated_data):
-        foto_file = validated_data.pop("foto_perfil_file", None)
-        for k, v in validated_data.items():
-            setattr(instance, k, v)
-        if foto_file is not None:
-            instance.foto_perfil_file = foto_file
+    def _with_upload(self, data, pet):
+        file = data.pop('imagen',None)
+        if file:
+            data['s3_url'] = upload(file,'fotos_mascota',scope_id=pet.pk,image_only=True)
+        return data
+
+    def create(self,data):
+        pet = Mascota.objects.select_for_update().get(pk=data['mascota'].pk)
+        if not _mascota_is_from_tutor(pet, require_role(self, 'TUTOR')):
+            raise PermissionDenied('Mascota ajena.')
+        data['mascota'] = pet
+        return super().create(self._with_upload(data,pet))
+
+    def update(self,instance,data):
+        pet = Mascota.objects.select_for_update().get(pk=instance.mascota_id)
+        instance = FotoMascota.objects.select_for_update().get(pk=instance.pk)
+        if not _mascota_is_from_tutor(pet, require_role(self, 'TUTOR')):
+            raise PermissionDenied('Mascota ajena.')
+        return super().update(instance,self._with_upload(data,pet))
+
+
+class MascotaSerializer(AdminWriteSerializer):
+    especie_id = serializers.IntegerField(read_only=True)
+    especie_nombre = serializers.CharField(source='raza.especie.nombre',read_only=True)
+    raza_id = serializers.PrimaryKeyRelatedField(source='raza',queryset=Raza.objects.select_related('especie'))
+    raza_nombre = serializers.CharField(source='raza.nombre',read_only=True)
+    perfil_tutor_id = serializers.IntegerField(read_only=True)
+    perfil_tutor_assign_id = serializers.PrimaryKeyRelatedField(source='perfil_tutor',queryset=PerfilTutor.objects.filter(user__is_active=True),write_only=True,required=False)
+    administrador_id = serializers.IntegerField(read_only=True)
+    edad_meses = serializers.IntegerField(read_only=True)
+    activo = serializers.SerializerMethodField()
+    tamano_cm = serializers.DecimalField(max_digits=5,decimal_places=2,required=False,allow_null=True, min_value=Decimal('0'),write_only=True)
+    fecha_registro = CompatibleDateTimeField(required=False)
+    fotos = FotoMascotaSerializer(many=True,read_only=True)
+    foto_url = serializers.ReadOnlyField(default=None)
+    tutor_nombres = serializers.CharField(source='perfil_tutor.user.nombres',read_only=True)
+    tutor_apellidos = serializers.CharField(source='perfil_tutor.user.apellidos',read_only=True)
+    class Meta:
+        model = Mascota
+        fields = ('id','nombre','sexo','fecha_nacimiento','edad_meses','estado','activo','fecha_registro','color','tamanio','tamano_cm','descripcion','ubicacion','especie_id','raza_id','perfil_tutor_id','perfil_tutor_assign_id','administrador_id','foto_url','fotos','tutor_nombres','tutor_apellidos','especie_nombre','raza_nombre')
+
+    def get_activo(self,obj):
+        return obj.estado != 'INACTIVO'
+
+    def validate_nombre(self,value):
+        value = normalized_text(value)
+        if not value:
+            raise serializers.ValidationError('El nombre es obligatorio.')
+        if Mascota.objects.filter(nombre__iexact=value).exclude(pk=getattr(self.instance,'pk',None)).exists():
+            raise serializers.ValidationError('Ya existe una mascota con ese nombre.')
+        return value
+
+    def validate(self,attrs):
+        user = require_role(self,'ADMIN','TUTOR')
+        if user.rol == 'TUTOR':
+            if not self.instance or not _mascota_is_from_tutor(self.instance,user):
+                raise PermissionDenied('Mascota ajena o registro no autorizado.')
+            if set(self.initial_data) - {'estado','activo'}:
+                raise PermissionDenied('El tutor únicamente puede desactivar su mascota.')
+            if 'activo' in self.initial_data and serializers.BooleanField().run_validation(self.initial_data['activo']):
+                raise PermissionDenied('El tutor no puede activar mascotas.')
+            if attrs.get('estado','INACTIVO') != 'INACTIVO' or not self.initial_data:
+                raise PermissionDenied('Solo se permite desactivar.')
+            if 'activo' not in self.initial_data and attrs.get('estado') != 'INACTIVO':
+                raise PermissionDenied('Solo se permite desactivar.')
+            return {'estado':'INACTIVO'}
+        if not self.instance:
+            try:
+                attrs['administrador'] = user.perfil_admin
+            except Administrador.DoesNotExist as exc:
+                raise serializers.ValidationError('El administrador debe tener un perfil administrativo.') from exc
+            if 'perfil_tutor' not in attrs:
+                raise serializers.ValidationError({'perfil_tutor_assign_id':'Seleccione un tutor.'})
+        if 'tamano_cm' in attrs:
+            cm = attrs.pop('tamano_cm')
+            if 'tamanio' in attrs:
+                raise serializers.ValidationError('Envíe tamanio o tamano_cm, no ambos.')
+            attrs['tamanio'] = str(cm) if cm is not None else None
+        raza = attrs.get('raza',getattr(self.instance,'raza',None))
+        if self.initial_data.get('especie_id') not in (None,'') and str(self.initial_data['especie_id']) != str(raza.especie_id if raza else ''):
+            raise serializers.ValidationError({'especie_id':'La especie debe coincidir con la raza.'})
+        if any(self.initial_data.get(k) not in (None,'') for k in ('edad_valor','edad_meses')) and not attrs.get('fecha_nacimiento'):
+            raise serializers.ValidationError({'fecha_nacimiento':'Indique la fecha de nacimiento; el nuevo modelo no almacena edades estimadas.'})
+        if 'activo' in self.initial_data:
+            active = serializers.BooleanField().run_validation(self.initial_data['activo'])
+            state = attrs.get('estado',getattr(self.instance,'estado','DISPONIBLE'))
+            if not active:
+                if 'estado' in attrs and state != 'INACTIVO':
+                    raise serializers.ValidationError('Estado y activo son incompatibles.')
+                attrs['estado'] = 'INACTIVO'
+            elif state == 'INACTIVO':
+                raise serializers.ValidationError('Seleccione explícitamente un estado activo.')
+        return attrs
+
+    def update(self, instance, data):
+        user = require_role(self,'ADMIN','TUTOR')
+        instance = Mascota.objects.select_for_update().get(pk=instance.pk)
+        if user.rol == 'TUTOR':
+            if not _mascota_is_from_tutor(instance,user) or data != {'estado':'INACTIVO'}:
+                raise PermissionDenied('Operación no autorizada.')
+            if instance.solicitudes.filter(estado__in=['PENDIENTE','APROBADA']).exists():
+                raise serializers.ValidationError('La mascota tiene solicitudes pendientes o aprobadas.')
+        return super().update(instance,data)
+
+    def to_representation(self,instance):
+        if not can_read_mascota(self.context.get('request'),instance):
+            raise PermissionDenied('Mascota no disponible para este usuario.')
+        data = super().to_representation(instance)
+        photos = data.get('fotos', [])
+        primary = max(photos, key=lambda f: (f['fecha'], f['id']), default=None)
+        data['foto_url'] = primary['imagen_url'] if primary else None
+        months = instance.edad_meses
+        data['edad_valor'] = months//12 if months is not None and months%12 == 0 else months
+        data['edad_unidad'] = 'ANIOS' if months is not None and months%12 == 0 else 'MESES'
+        try:
+            data['tamano_cm'] = str(Decimal(instance.tamanio)) if instance.tamanio else None
+        except InvalidOperation:
+            data['tamano_cm'] = None
+        return data
+
+
+class HistorialMedicoSerializer(ReadOnlySerializer):
+    aws_s3_file = serializers.SerializerMethodField()
+    cartilla_id = serializers.IntegerField(read_only=True)
+    class Meta:
+        model = HistorialMedico
+        fields = ('id','cartilla_id','aws_s3_file')
+    def get_aws_s3_file(self,obj):
+        return checked_url(obj.aws_s3_file,can_read_mascota(self.context.get('request'),obj.cartilla.mascota))
+    def to_representation(self,instance):
+        if not can_read_mascota(self.context.get('request'),instance.cartilla.mascota):
+            raise PermissionDenied('Historial no autorizado.')
+        return super().to_representation(instance)
+
+
+class CartillaMedicaSerializer(AdminWriteSerializer):
+    mascota_id = serializers.PrimaryKeyRelatedField(source='mascota',queryset=Mascota.objects.all())
+    historial_medico_id = serializers.IntegerField(source='historial.pk',read_only=True,default=None)
+    fecha = CompatibleDateTimeField(required=False)
+    class Meta:
+        model = CartillaMedica
+        fields = ('id','mascota_id','historial_medico_id','esterilizado','enfermedades_anteriores','actitud','alergias','condicion_corporal','peso_kg','estado_deshidratacion','mucosa_oral_conjuntival','mucosa_intima','mucosa_rectal','mucosa_ojos','mucosa_nodulos','mucosa_piel','locomocion','temperatura_c','frec_cardiaca_lpm','frec_respiratoria_rpm','fecha')
+    def validate(self,attrs):
+        super().validate(attrs)
+        if self.instance and 'mascota' in attrs and attrs['mascota'].pk != self.instance.mascota_id:
+            raise serializers.ValidationError('No se puede reasignar una cartilla.')
+        if 'historial_medico_id' in self.initial_data and self.initial_data['historial_medico_id'] not in (None,'',getattr(getattr(self.instance,'historial',None),'pk',None)):
+            raise serializers.ValidationError('El historial se administra automáticamente.')
+        return attrs
+    def to_representation(self,instance):
+        if not can_read_mascota(self.context.get('request'),instance.mascota):
+            raise PermissionDenied('Cartilla no autorizada.')
+        return super().to_representation(instance)
+
+
+class VacunaSerializer(AdminWriteSerializer):
+    """Catálogo, no registro de aplicación."""
+    class Meta:
+        model = Vacuna
+        fields = ('id','nombre')
+    def validate(self, attrs):
+        super().validate(attrs)
+        if any(key in self.initial_data for key in ('cartilla_medica_id','tipo','producto','fecha_aplicacion','proxima_dosis','veterinaria')):
+            raise serializers.ValidationError('Las aplicaciones se registran mediante HistorialVacunacionSerializer, no en el catálogo.')
+        return attrs
+
+    def to_representation(self, instance):
+        req = self.context.get('request')
+        user = _require_auth(req)
+        if user.rol != 'ADMIN':
+            pets = Mascota.objects.filter(Q(historiales_vacunacion__vacuna=instance) | Q(esquemas__esquema_vacunacion__detalles__vacuna=instance))
+            if user.rol == 'TUTOR':
+                pets = pets.filter(perfil_tutor__user_id=user.pk)
+            elif user.rol == 'ADOPTANTE':
+                pets = pets.filter(Q(estado='DISPONIBLE') | Q(solicitudes__perfil_adoptante__user_id=user.pk, solicitudes__estado='APROBADA'))
+            else:
+                raise PermissionDenied('Catálogo no autorizado.')
+            if not pets.exists():
+                raise PermissionDenied('Catálogo no autorizado.')
+        return super().to_representation(instance)
+
+
+
+class EsquemaVacunacionSerializer(AdminWriteSerializer):
+    class Meta:
+        model = EsquemaVacunacion
+        fields = ('id','especie','nombre')
+
+    def to_representation(self, instance):
+        req = self.context.get('request')
+        user = _require_auth(req)
+        if user.rol != 'ADMIN':
+            pets = Mascota.objects.filter(Q(esquemas__esquema_vacunacion=instance))
+            if user.rol == 'TUTOR':
+                pets = pets.filter(perfil_tutor__user_id=user.pk)
+            elif user.rol == 'ADOPTANTE':
+                pets = pets.filter(Q(estado='DISPONIBLE') | Q(solicitudes__perfil_adoptante__user_id=user.pk, solicitudes__estado='APROBADA'))
+            else:
+                raise PermissionDenied('Catálogo no autorizado.')
+            if not pets.exists():
+                raise PermissionDenied('Catálogo no autorizado.')
+        return super().to_representation(instance)
+
+
+
+class DetalleEsquemaSerializer(AdminWriteSerializer):
+    class Meta:
+        model = DetalleEsquema
+        fields = ('id','esquema_vacunacion','vacuna','nro_dosis','edad_min_sem','intervalo_min_dias')
+
+    def to_representation(self, instance):
+        req = self.context.get('request')
+        user = _require_auth(req)
+        if user.rol != 'ADMIN':
+            pets = Mascota.objects.filter(Q(esquemas__esquema_vacunacion=instance.esquema_vacunacion))
+            if user.rol == 'TUTOR':
+                pets = pets.filter(perfil_tutor__user_id=user.pk)
+            elif user.rol == 'ADOPTANTE':
+                pets = pets.filter(Q(estado='DISPONIBLE') | Q(solicitudes__perfil_adoptante__user_id=user.pk, solicitudes__estado='APROBADA'))
+            else:
+                raise PermissionDenied('Catálogo no autorizado.')
+            if not pets.exists():
+                raise PermissionDenied('Catálogo no autorizado.')
+        return super().to_representation(instance)
+
+
+
+class EsquemaMascotaSerializer(AdminWriteSerializer):
+    class Meta:
+        model = EsquemaMascota
+        fields = ('id','mascota','esquema_vacunacion','fecha_inicio','fecha_fin')
+    def to_representation(self,instance):
+        if not can_read_mascota(self.context.get('request'),instance.mascota):
+            raise PermissionDenied('Esquema no autorizado.')
+        return super().to_representation(instance)
+
+
+class HistorialVacunacionSerializer(AdminWriteSerializer):
+    archivo = serializers.FileField(write_only=True,required=False)
+    url = serializers.SerializerMethodField()
+    vacuna_nombre = serializers.CharField(source='vacuna.nombre',read_only=True)
+    class Meta:
+        model = HistorialVacunacion
+        fields = ('id','mascota','vacuna','vacuna_nombre','esquema_mascota','detalle_esquema','fecha_aplicacion','observacion','url','archivo')
+    def get_url(self,obj):
+        return checked_url(obj.url,can_read_mascota(self.context.get('request'),obj.mascota))
+    def create(self,data):
+        file = data.pop('archivo',None)
+        if file:
+            data['url'] = upload(file,'vacunacion')
+        return super().create(data)
+    def update(self,instance,data):
+        file = data.pop('archivo',None)
+        if file:
+            data['url'] = upload(file,'vacunacion')
+        return super().update(instance,data)
+    def to_representation(self,instance):
+        if not can_read_mascota(self.context.get('request'),instance.mascota):
+            raise PermissionDenied('Registro de vacunación no autorizado.')
+        return super().to_representation(instance)
+
+
+class SolicitudAdopcionSerializer(SafeModelSerializer):
+    mascota_nombre = serializers.CharField(source='mascota.nombre',read_only=True)
+    tutor_email = serializers.EmailField(source='mascota.perfil_tutor.user.email',read_only=True)
+    adoptante_email = serializers.EmailField(source='perfil_adoptante.user.email',read_only=True)
+    class Meta:
+        model = SolicitudAdopcion
+        fields = ('id','mascota','perfil_adoptante','estado','motivacion','created_at','mascota_nombre','tutor_email','adoptante_email')
+        read_only_fields = ('perfil_adoptante','estado','created_at')
+    def validate(self,attrs):
+        user = require_role(self,'ADOPTANTE')
+        if self.instance:
+            raise PermissionDenied('La solicitud no se modifica mediante este recurso.')
+        _require_adoptante_profile(user)
+        if attrs['mascota'].estado != 'DISPONIBLE':
+            raise serializers.ValidationError('La mascota no está disponible.')
+        return attrs
+    def create(self,data):
+        user = require_role(self,'ADOPTANTE')
+        pet = Mascota.objects.select_for_update().get(pk=data['mascota'].pk)
+        if pet.estado != 'DISPONIBLE':
+            raise serializers.ValidationError('La mascota ya no está disponible.')
+        data.update(mascota=pet,perfil_adoptante=_require_adoptante_profile(user),estado='PENDIENTE')
+        return super().create(data)
+    def to_representation(self,instance):
+        if not can_read_solicitud(self.context.get('request'),instance):
+            raise PermissionDenied('Solicitud no autorizada.')
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        view = self.context.get('view')
+        # Solo en el detalle individual de una solicitud propia del tutor.
+        if (_get_rol(request) == 'TUTOR' and getattr(view, 'action', None) == 'retrieve'
+                and _solicitud_is_from_tutor(instance, request.user)):
+            profile = instance.perfil_adoptante
+            user = profile.user
+            ratings = list(Valoracion.objects.filter(usuario_id=user.pk, autor__rol='TUTOR')
+                           .order_by('-creado_en', '-id').values('id', 'puntuacion', 'comentario', 'creado_en'))
+            for rating in ratings:
+                rating['creado_en'] = rating['creado_en'].isoformat()
+            data['revision_adoptante'] = {
+                'nombres': user.nombres, 'apellidos': user.apellidos,
+                'email': user.email, 'telefono': user.telefono,
+                'edad': age_years(profile.fecha_nacimiento), 'sexo': profile.sexo,
+                'ocupacion': profile.ocupacion, 'tiene_patio': profile.tiene_patio,
+                'direccion': profile.direccion, 'ci': profile.ci,
+                'foto_perfil': checked_url(user.foto_perfil_s3, True),
+                'documentos': [
+                    {'nombre': label, 'url': checked_url(getattr(profile, field), True)}
+                    for label, field in (
+                        ('Carnet de identidad', 'foto_ci_s3'),
+                        ('Recibo de luz', 'foto_recibo_luz_s3'),
+                        ('Fotografía del domicilio', 'foto_domicilio_s3'),
+                        ('Croquis', 'foto_croquis_s3'),
+                    )
+                ],
+                'total_valoraciones': len(ratings),
+                'promedio': round(sum(r['puntuacion'] for r in ratings) / len(ratings), 2) if ratings else None,
+                'valoraciones': ratings,
+            }
+        return data
+
+
+class SolicitudTutorEstadoSerializer(SafeModelSerializer):
+    estado = serializers.ChoiceField(choices=['APROBADA','RECHAZADA'])
+    class Meta:
+        model = SolicitudAdopcion
+        fields = ('estado',)
+    def validate(self,attrs):
+        user = require_role(self,'TUTOR')
+        if not self.instance or not _solicitud_is_from_tutor(self.instance,user):
+            raise PermissionDenied('Solicitud ajena.')
+        if self.instance.estado != 'PENDIENTE':
+            raise serializers.ValidationError('Solo puede resolver solicitudes pendientes.')
+        return attrs
+    def update(self,instance,data):
+        # El orden de bloqueo coincide con models.py: mascota, solicitud.
+        pet = Mascota.objects.select_for_update().get(pk=instance.mascota_id)
+        instance = SolicitudAdopcion.objects.select_for_update().get(pk=instance.pk)
+        if instance.estado != 'PENDIENTE' or not _solicitud_is_from_tutor(instance,require_role(self,'TUTOR')):
+            raise serializers.ValidationError('La solicitud ya fue resuelta o no está autorizada.')
+        if data['estado'] == 'APROBADA':
+            if pet.estado != 'DISPONIBLE':
+                raise serializers.ValidationError('La mascota no está disponible.')
+        instance.estado = data['estado']
         instance.save()
         return instance
 
 
-# ============================================================
-# ESPECIES / RAZAS
-# ============================================================
-class EspecieSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Especie
-        fields = ["id", "nombre"]
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        rol = _get_rol(request)
-        if self.instance is None and rol != "ADMIN":
-            raise serializers.ValidationError("Solo ADMIN puede registrar especies.")
-        return attrs
-
-
-class RazaSerializer(serializers.ModelSerializer):
-    especie_id = serializers.PrimaryKeyRelatedField(source="especie", queryset=Especie.objects.all())
-
-    class Meta:
-        model = Raza
-        fields = ["id", "especie_id", "nombre"]
-
-    def validate_nombre(self, value):
-        if not value or not value.strip():
-            raise serializers.ValidationError("El nombre de la raza es obligatorio.")
-        return value.strip()
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        rol = _get_rol(request)
-
-        if self.instance is None and rol != "ADMIN":
-            raise serializers.ValidationError("Solo ADMIN puede registrar razas.")
-
-        especie = attrs.get("especie")
-        nombre = attrs.get("nombre") or getattr(self.instance, "nombre", None)
-
-        if especie and nombre:
-            qs = Raza.objects.filter(especie=especie, nombre__iexact=nombre.strip())
-            if self.instance:
-                qs = qs.exclude(id=self.instance.id)
-            if qs.exists():
-                raise serializers.ValidationError(
-                    {"nombre": "Ya existe una raza con ese nombre para la especie seleccionada."}
-                )
-
-        return attrs
-
-
-# ============================================================
-# S3 helpers (si necesitas presign por s3_url)
-# ============================================================
-def _s3_client():
-    return boto3.client(
-        "s3",
-        aws_access_key_id=getattr(settings, "AWS_ACCESS_KEY_ID", None),
-        aws_secret_access_key=getattr(settings, "AWS_SECRET_ACCESS_KEY", None),
-        region_name=getattr(settings, "AWS_S3_REGION_NAME", None),
-    )
-
-
-def _extract_bucket_and_key_from_url(s3_url: str):
-    if not s3_url:
-        return (None, None)
-
-    p = urlparse(s3_url)
-    host = p.netloc or ""
-    path = (p.path or "").lstrip("/")
-
-    if host.endswith(".s3.amazonaws.com"):
-        bucket = host.replace(".s3.amazonaws.com", "")
-        return bucket, path
-
-    if ".s3." in host and host.endswith(".amazonaws.com"):
-        bucket = host.split(".s3.")[0]
-        return bucket, path
-
-    if host.startswith("s3.") or host == "s3.amazonaws.com":
-        if "/" in path:
-            bucket, key = path.split("/", 1)
-            return bucket, key
-
-    return (None, None)
-
-
-def _presign(bucket: str, key: str, expires_seconds: int = 3600) -> str:
-    if not bucket or not key:
-        return ""
-    s3 = _s3_client()
-    try:
-        return s3.generate_presigned_url(
-            ClientMethod="get_object",
-            Params={"Bucket": bucket, "Key": key},
-            ExpiresIn=expires_seconds,
-        )
-    except Exception:
-        return ""
-
-
-# ============================================================
-# FOTOS MASCOTA
-# Reglas:
-# - ADMIN: NO crea/edita/elimina (solo lectura)
-# - TUTOR: gestiona fotos de SUS mascotas
-# - ADOPTANTE: solo lectura (filtrado por viewset)
-# ============================================================
-from django.utils import timezone
-from rest_framework import serializers
-
-from .models import FotoMascota, Mascota
-
-# usa tus helpers existentes:
-# _require_auth, _get_rol, _mascota_is_from_tutor
-
-
-class FotoMascotaSerializer(serializers.ModelSerializer):
-    mascota_id = serializers.PrimaryKeyRelatedField(
-        queryset=Mascota.objects.all(),
-        source="mascota",
-        required=True,
-    )
-    imagen_url = serializers.SerializerMethodField(read_only=True)
-
-    class Meta:
-        model = FotoMascota
-        fields = ["id", "mascota_id", "imagen", "s3_url", "imagen_url", "fecha"]
-        extra_kwargs = {
-            "imagen": {"required": False, "allow_null": True, "write_only": True},
-            "s3_url": {"read_only": True},
-            "fecha": {"required": False},
-        }
-
-    def get_imagen_url(self, obj):
-        return getattr(obj, "imagen_url", None) or ""
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        user = _require_auth(request)
-        rol = _get_rol(request)
-
-        # ✅ lectura: cualquiera autenticado según tus permisos de ViewSet/queryset
-        if request and request.method in ("GET", "HEAD", "OPTIONS"):
-            return attrs
-
-        # ✅ SOLO TUTOR puede crear/editar/eliminar fotos
-        if rol != "TUTOR":
-            raise serializers.ValidationError("Solo TUTOR puede gestionar fotos de mascota.")
-
-        # ✅ mascota: en create viene en attrs; en update puede venir o no
-        mascota = attrs.get("mascota") or getattr(self.instance, "mascota", None)
-        if not mascota:
-            raise serializers.ValidationError({"mascota_id": "mascota_id es obligatorio."})
-
-        # ✅ ownership: solo fotos de sus mascotas
-        if not _mascota_is_from_tutor(mascota, user):
-            raise serializers.ValidationError({"mascota_id": "Esa mascota no te pertenece."})
-
-        # ✅ en create debes mandar imagen
-        if self.instance is None and not attrs.get("imagen"):
-            raise serializers.ValidationError({"imagen": "Debes enviar una imagen."})
-
-        # ✅ en update: si mandan imagen, ok (si no mandan, también ok)
-        return attrs
-
-    def create(self, validated_data):
-        # fecha por defecto
-        if not validated_data.get("fecha"):
-            validated_data["fecha"] = timezone.now().date()
-
-        imagen = validated_data.get("imagen")
-        if imagen is not None:
-            try:
-                imagen.seek(0)
-            except Exception:
-                pass
-
-        return super().create(validated_data)
-
-    def update(self, instance, validated_data):
-        # si actualizas imagen, resetea puntero
-        imagen = validated_data.get("imagen")
-        if imagen is not None:
-            try:
-                imagen.seek(0)
-            except Exception:
-                pass
-
-        return super().update(instance, validated_data)
-
-# ============================================================
-# MASCOTAS
-# Reglas:
-# - ADMIN: CRUD total
-# - TUTOR: SOLO lectura (lo controla el ViewSet + Permission)
-# - ADOPTANTE: SOLO lectura (filtrado en ViewSet)
-#
-# ✅ FIX CRÍTICO:
-# ADMIN DEBE ENVIAR perfil_tutor_assign_id al crear,
-# para no tener IntegrityError perfil_tutor_id NULL
-# ============================================================
-from decimal import Decimal
-from django.utils import timezone
-from rest_framework import serializers
-
-# Asegúrate de tener esto arriba en tu archivo:
-# from .models import Mascota, Especie, Raza, PerfilTutor
-# from .serializers import FotoMascotaSerializer (si está en el mismo archivo, no lo importes circular)
-# y tu helper:
-# def _get_rol(request) -> str: ...
-
-
-class MascotaSerializer(serializers.ModelSerializer):
-
-    # ==========================================================
-    # ESPECIE Y RAZA
-    # ==========================================================
-
-    especie_id = serializers.PrimaryKeyRelatedField(
-        queryset=Especie.objects.all(),
-        source="especie",
-    )
-
-    raza_id = serializers.PrimaryKeyRelatedField(
-        queryset=Raza.objects.all(),
-        source="raza",
-        allow_null=True,
-        required=False,
-    )
-
-    # ==========================================================
-    # ESTADO ACTIVO
-    # ==========================================================
-
-    activo = serializers.BooleanField(required=False)
-
-    # ==========================================================
-    # TUTOR
-    # ==========================================================
-
-    perfil_tutor_id = serializers.IntegerField(
-        source="perfil_tutor.id",
-        read_only=True,
-    )
-
-    perfil_tutor_assign_id = serializers.PrimaryKeyRelatedField(
-        source="perfil_tutor",
-        queryset=PerfilTutor.objects.all(),
-        write_only=True,
-        required=False,
-        allow_null=True,
-    )
-
-    # ==========================================================
-    # TAMAÑO
-    # ==========================================================
-
-    tamano_cm = serializers.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        required=False,
-        allow_null=True,
-        min_value=Decimal("0.00"),
-    )
-
-    # ==========================================================
-    # EDAD
-    # ==========================================================
-
-    edad_valor = serializers.IntegerField(
-        required=False,
-        allow_null=True,
-        min_value=0,
-        write_only=True,
-    )
-
-    edad_unidad = serializers.ChoiceField(
-        required=False,
-        choices=[
-            ("MESES", "Meses"),
-            ("ANIOS", "Años"),
-        ],
-        write_only=True,
-    )
-
-    # ==========================================================
-    # FOTOGRAFÍAS
-    # ==========================================================
-
-    fotos = FotoMascotaSerializer(
-        many=True,
-        read_only=True,
-    )
-
-    foto_url = serializers.SerializerMethodField()
-
-    # ==========================================================
-    # INFORMACIÓN DEL TUTOR
-    # ==========================================================
-
-    tutor_nombres = serializers.CharField(
-        source="perfil_tutor.user.nombres",
-        read_only=True,
-    )
-
-    tutor_apellidos = serializers.CharField(
-        source="perfil_tutor.user.apellidos",
-        read_only=True,
-    )
-
-    tutor_telefono = serializers.CharField(
-        source="perfil_tutor.user.telefono",
-        read_only=True,
-    )
-
-    tutor_email = serializers.EmailField(
-        source="perfil_tutor.user.email",
-        read_only=True,
-    )
-
-    # ==========================================================
-    # NOMBRES DE ESPECIE Y RAZA
-    # ==========================================================
-
-    especie_nombre = serializers.CharField(
-        source="especie.nombre",
-        read_only=True,
-    )
-
-    raza_nombre = serializers.CharField(
-        source="raza.nombre",
-        read_only=True,
-    )
-
-    # ==========================================================
-    # META
-    # ==========================================================
-
-    class Meta:
-        model = Mascota
-
-        fields = [
-            "id",
-            "nombre",
-            "sexo",
-            "edad_meses",
-            "edad_valor",
-            "edad_unidad",
-            "estado",
-            "activo",
-            "fecha_registro",
-            "color",
-            "tamano_cm",
-            "descripcion",
-            "ubicacion",
-
-            "especie_id",
-            "raza_id",
-
-            "perfil_tutor_id",
-            "perfil_tutor_assign_id",
-
-            "foto_url",
-            "fotos",
-
-            "tutor_nombres",
-            "tutor_apellidos",
-            "tutor_telefono",
-            "tutor_email",
-
-            "especie_nombre",
-            "raza_nombre",
-
-            "created_at",
-            "updated_at",
-        ]
-
-        read_only_fields = [
-            "id",
-            "perfil_tutor_id",
-            "foto_url",
-            "fotos",
-            "tutor_nombres",
-            "tutor_apellidos",
-            "tutor_telefono",
-            "tutor_email",
-            "especie_nombre",
-            "raza_nombre",
-            "created_at",
-            "updated_at",
-        ]
-
-    # ==========================================================
-    # VALIDAR NOMBRE ÚNICO
-    # ==========================================================
-
-    def validate_nombre(self, value):
-
-        nombre = value.strip()
-
-        if not nombre:
-            raise serializers.ValidationError(
-                "El nombre de la mascota es obligatorio."
-            )
-
-        # Buscar el nombre en todas las mascotas,
-        # independientemente del tutor o del estado.
-        mascotas_existentes = Mascota.objects.filter(
-            nombre__iexact=nombre
-        )
-
-        # Al editar, excluir la mascota actual.
-        if self.instance is not None:
-            mascotas_existentes = mascotas_existentes.exclude(
-                pk=self.instance.pk
-            )
-
-        if mascotas_existentes.exists():
-            raise serializers.ValidationError(
-                "Ya existe una mascota registrada con este nombre. "
-                "Ingrese un nombre diferente."
-            )
-
-        return nombre
-
-    # ==========================================================
-    # OBTENER FOTO PRINCIPAL
-    # ==========================================================
-
-    def get_foto_url(self, obj: Mascota):
-
-        foto = obj.fotos.order_by(
-            "-fecha",
-            "-id"
-        ).first()
-
-        if not foto:
-            return ""
-
-        return (
-            getattr(foto, "imagen_url", None)
-            or getattr(foto, "s3_url", "")
-            or ""
-        )
-
-    # ==========================================================
-    # VALIDAR FECHA DE REGISTRO
-    # ==========================================================
-
-    def validate_fecha_registro(self, value):
-
-        if value and value > timezone.now().date():
-            raise serializers.ValidationError(
-                "La fecha de registro no puede ser futura."
-            )
-
-        return value
-
-    # ==========================================================
-    # VALIDACIONES GENERALES
-    # ==========================================================
-
-    def validate(self, attrs):
-
-        request = self.context.get("request")
-
-        # ------------------------------------------------------
-        # 1. CONVERTIR EDAD A MESES
-        # ------------------------------------------------------
-
-        edad_valor = attrs.pop(
-            "edad_valor",
-            None
-        )
-
-        edad_unidad = attrs.pop(
-            "edad_unidad",
-            None
-        )
-
-        if edad_valor is not None:
-
-            unidad = (
-                edad_unidad or "MESES"
-            ).upper()
-
-            attrs["edad_meses"] = (
-                int(edad_valor) * 12
-                if unidad == "ANIOS"
-                else int(edad_valor)
-            )
-
-        # ------------------------------------------------------
-        # 2. VALIDAR RAZA SEGÚN ESPECIE
-        # ------------------------------------------------------
-
-        especie = (
-            attrs.get("especie")
-            or getattr(self.instance, "especie", None)
-        )
-
-        raza = (
-            attrs.get("raza")
-            or getattr(self.instance, "raza", None)
-        )
-
-        if (
-            raza
-            and especie
-            and raza.especie_id != especie.id
-        ):
-            raise serializers.ValidationError({
-                "raza_id":
-                    "La raza seleccionada no corresponde "
-                    "a la especie elegida."
-            })
-
-        # ------------------------------------------------------
-        # 3. EXIGIR TUTOR AL ADMINISTRADOR
-        # ------------------------------------------------------
-
-        if request and self.instance is None:
-
-            rol = _get_rol(request)
-
-            if rol == "ADMIN":
-
-                if (
-                    "perfil_tutor" not in attrs
-                    or attrs.get("perfil_tutor") is None
-                ):
-                    raise serializers.ValidationError({
-                        "perfil_tutor_assign_id":
-                            "Debe seleccionar un tutor "
-                            "para registrar la mascota."
-                    })
-
-        # ------------------------------------------------------
-        # 4. ESTADO ACTIVO POR DEFECTO
-        # ------------------------------------------------------
-
-        if (
-            self.instance is None
-            and "activo" not in attrs
-        ):
-            attrs["activo"] = True
-
-        return attrs
-
-    # ==========================================================
-    # REPRESENTACIÓN DE LOS DATOS
-    # ==========================================================
-
-    def to_representation(self, instance):
-
-        data = super().to_representation(instance)
-
-        # Recuperar edad para mostrar en Angular.
-        edad_meses = instance.edad_meses
-
-        if edad_meses is None:
-
-            data["edad_valor"] = None
-            data["edad_unidad"] = "MESES"
-
-        else:
-
-            if edad_meses % 12 == 0:
-
-                data["edad_valor"] = (
-                    edad_meses // 12
-                )
-
-                data["edad_unidad"] = "ANIOS"
-
-            else:
-
-                data["edad_valor"] = edad_meses
-                data["edad_unidad"] = "MESES"
-
-        return data
-
-# ============================================================
-# HISTORIAL MÉDICO
-# ADMIN CRUD, TUTOR solo lectura
-# ============================================================
-class HistorialMedicoSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = HistorialMedico
-        fields = ["id", "aws_s3_file"]
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        _require_auth(request)
-        rol = _get_rol(request)
-
-        if rol == "ADMIN":
-            return attrs
-
-        if request and request.method in ("GET", "HEAD", "OPTIONS"):
-            return attrs
-
-        raise serializers.ValidationError("No tienes permiso para gestionar historial médico.")
-
-
-# ============================================================
-# CARTILLAS MÉDICAS
-# ADMIN CRUD, TUTOR solo lectura
-# ============================================================
-class CartillaMedicaSerializer(serializers.ModelSerializer):
-    mascota_id = serializers.PrimaryKeyRelatedField(queryset=Mascota.objects.all(), source="mascota")
-    historial_medico_id = serializers.PrimaryKeyRelatedField(
-        queryset=HistorialMedico.objects.all(),
-        source="historial_medico",
-        allow_null=True,
-        required=False,
-    )
-
-    class Meta:
-        model = CartillaMedica
-        fields = [
-            "id",
-            "mascota_id",
-            "historial_medico_id",
-            "esterilizado",
-            "enfermedades_anteriores",
-            "actitud",
-            "alergias",
-            "condicion_corporal",
-            "peso_kg",
-            "estado_deshidratacion",
-            "mucosa_oral_conjuntival",
-            "mucosa_intima",
-            "mucosa_rectal",
-            "mucosa_ojos",
-            "mucosa_nodulos",
-            "mucosa_piel",
-            "locomocion",
-            "temperatura_c",
-            "frec_cardiaca_lpm",
-            "frec_respiratoria_rpm",
-            "fecha",
-        ]
-
-    def validate_fecha(self, value):
-        if value and value > timezone.now().date():
-            raise serializers.ValidationError("La fecha de la cartilla no puede ser futura.")
-        return value
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        _require_auth(request)
-        rol = _get_rol(request)
-
-        if rol == "ADMIN":
-            return attrs
-
-        if request and request.method in ("GET", "HEAD", "OPTIONS"):
-            return attrs
-
-        raise serializers.ValidationError("No tienes permiso para gestionar cartillas médicas.")
-
-
-# ============================================================
-# VACUNAS
-# ADMIN CRUD, TUTOR solo lectura
-# ============================================================
-class VacunaSerializer(serializers.ModelSerializer):
-    cartilla_medica_id = serializers.PrimaryKeyRelatedField(
-        queryset=CartillaMedica.objects.all(),
-        source="cartilla_medica"
-    )
-
-    class Meta:
-        model = Vacuna
-        fields = ["id", "cartilla_medica_id", "tipo", "producto", "fecha_aplicacion", "proxima_dosis", "veterinaria"]
-
-    def validate_fecha_aplicacion(self, value):
-        if value and value > timezone.now().date():
-            raise serializers.ValidationError("La fecha de aplicación no puede ser futura.")
-        return value
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        _require_auth(request)
-        rol = _get_rol(request)
-
-        fa = attrs.get("fecha_aplicacion")
-        pd = attrs.get("proxima_dosis")
-        if fa and pd and pd < fa:
-            raise serializers.ValidationError(
-                {"proxima_dosis": "La próxima dosis no puede ser anterior a la fecha de aplicación."}
-            )
-
-        if rol == "ADMIN":
-            return attrs
-
-        if request and request.method in ("GET", "HEAD", "OPTIONS"):
-            return attrs
-
-        raise serializers.ValidationError("No tienes permiso para gestionar vacunas.")
-
-
-# ============================================================
-# SOLICITUDES / NOTIFICACIONES
-# ============================================================
-class SolicitudAdopcionSerializer(serializers.ModelSerializer):
-    mascota_nombre = serializers.CharField(source="mascota.nombre", read_only=True)
-    tutor_email = serializers.CharField(source="mascota.perfil_tutor.user.email", read_only=True)
-    adoptante_email = serializers.CharField(source="perfil_adoptante.user.email", read_only=True)
-
-    class Meta:
-        model = SolicitudAdopcion
-        fields = [
-            "id",
-            "mascota",
-            "perfil_adoptante",
-            "estado",
-            "motivacion",
-            "created_at",
-            "updated_at",
-            "mascota_nombre",
-            "tutor_email",
-            "adoptante_email",
-        ]
-        read_only_fields = [
-            "id",
-            "perfil_adoptante",
-            "estado",
-            "created_at",
-            "updated_at",
-            "mascota_nombre",
-            "tutor_email",
-            "adoptante_email",
-        ]
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        if not request:
-            return attrs
-
-        if request.method == "POST":
-            if getattr(request.user, "rol", None) != "ADOPTANTE":
-                raise serializers.ValidationError("Solo un adoptante puede crear solicitudes.")
-
-            perfil_adoptante = getattr(request.user, "perfil_adoptante", None)
-            if not perfil_adoptante:
-                raise serializers.ValidationError("El usuario no tiene perfil de adoptante.")
-
-            mascota = attrs.get("mascota")
-            if SolicitudAdopcion.objects.filter(
-                mascota=mascota,
-                perfil_adoptante=perfil_adoptante,
-                estado="PENDIENTE",
-            ).exists():
-                raise serializers.ValidationError("Ya tienes una solicitud pendiente para esta mascota.")
-
-        return attrs
-
-    def create(self, validated_data):
-        user = self.context["request"].user
-        validated_data["perfil_adoptante"] = user.perfil_adoptante
-        validated_data["estado"] = "PENDIENTE"
-        return super().create(validated_data)
-
-
-class SolicitudTutorEstadoSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = SolicitudAdopcion
-        fields = ["estado"]
-
-    def validate_estado(self, value):
-        if value not in ["APROBADA", "RECHAZADA"]:
-            raise serializers.ValidationError("El tutor solo puede cambiar a APROBADA o RECHAZADA.")
-        return value
-
-
-class NotificacionSerializer(serializers.ModelSerializer):
+class NotificacionSerializer(ReadOnlySerializer):
     class Meta:
         model = Notificacion
-        fields = ["id", "solicitud", "perfil_tutor", "tipo", "titulo", "cuerpo", "creada_en", "leida"]
-        read_only_fields = ["creada_en"]
+        fields = ('id','usuario','solicitud','seguimiento','tipo','titulo','cuerpo','creada_en')
+    def to_representation(self,instance):
+        user = _require_auth(self.context.get('request'))
+        if user.pk != instance.usuario_id:
+            raise PermissionDenied('Notificación ajena.')
+        return super().to_representation(instance)
 
 
-# ============================================================
-# VALORACIONES
-# ============================================================
-class ValoracionSerializer(serializers.ModelSerializer):
-    usuario = serializers.PrimaryKeyRelatedField(queryset=UserModel.objects.all(), required=True)
-
-    usuario_id = serializers.IntegerField(source="usuario.id", read_only=True)
-    usuario_email = serializers.EmailField(source="usuario.email", read_only=True)
-
-    autor_id = serializers.IntegerField(source="autor.id", read_only=True)
-    autor_email = serializers.EmailField(source="autor.email", read_only=True)
-
+class ValoracionSerializer(SafeModelSerializer):
+    autor_id = serializers.IntegerField(read_only=True)
+    usuario_id = serializers.IntegerField(read_only=True)
+    autor_email = serializers.EmailField(source='autor.email',read_only=True)
+    usuario_email = serializers.EmailField(source='usuario.email',read_only=True)
     class Meta:
         model = Valoracion
-        fields = [
-            "id",
-            "autor_id",
-            "autor_email",
-            "usuario",
-            "usuario_id",
-            "usuario_email",
-            "puntuacion",
-            "comentario",
-            "creado_en",
-        ]
-        read_only_fields = ["id", "autor_id", "autor_email", "usuario_id", "usuario_email", "creado_en"]
-
-    def validate_puntuacion(self, value):
-        if value < 1 or value > 5:
-            raise serializers.ValidationError("La puntuación debe estar entre 1 y 5.")
-        return value
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        user = _require_auth(request)
-        rol = _get_rol(request)
-
-        if rol == "ADMIN":
-            raise serializers.ValidationError("ADMIN solo puede listar valoraciones.")
-
-        if rol not in ("TUTOR", "ADOPTANTE"):
-            raise serializers.ValidationError("No autorizado.")
-
-        if self.instance is not None and "usuario" in attrs:
-            if attrs["usuario"].id != self.instance.usuario_id:
-                raise serializers.ValidationError({"usuario": "No se puede cambiar el usuario calificado."})
-
-        target = attrs.get("usuario") or (self.instance.usuario if self.instance else None)
-
-        if target and target.id == user.id:
-            raise serializers.ValidationError({"usuario": "No puedes calificarte a ti mismo."})
-
-        if target:
-            target_rol = (getattr(target, "rol", "") or "").upper()
-            if rol == "TUTOR" and target_rol != "ADOPTANTE":
-                raise serializers.ValidationError({"usuario": "Como TUTOR solo puedes calificar a ADOPTANTES."})
-            if rol == "ADOPTANTE" and target_rol != "TUTOR":
-                raise serializers.ValidationError({"usuario": "Como ADOPTANTE solo puedes calificar a TUTORES."})
-
+        fields = ('id','autor_id','autor_email','usuario','usuario_id','usuario_email','puntuacion','comentario','creado_en')
+        read_only_fields = ('creado_en',)
+    def validate(self,attrs):
+        user = require_role(self,'TUTOR')
+        target = attrs.get('usuario',getattr(self.instance,'usuario',None))
+        if not target or not target.is_active or target.pk == user.pk:
+            raise serializers.ValidationError('Usuario evaluado inválido.')
+        if (user.rol,target.rol) not in {('TUTOR','ADOPTANTE')}:
+            raise PermissionDenied('Combinación de roles no autorizada.')
+        if self.instance and (self.instance.autor_id != user.pk or target.pk != self.instance.usuario_id):
+            raise PermissionDenied('No puede modificar esa valoración.')
+        if user.rol == 'TUTOR' and not SolicitudAdopcion.objects.filter(mascota__perfil_tutor__user_id=user.pk,perfil_adoptante__user_id=target.pk,estado='APROBADA').exists():
+            raise PermissionDenied('Solo puede valorar adoptantes vinculados a una adopción aprobada.')
         return attrs
+    def create(self,data):
+        data['autor'] = require_role(self,'TUTOR')
+        return super().create(data)
+    def to_representation(self,instance):
+        user = _require_auth(self.context.get('request'))
+        if user.rol not in ('ADMIN','TUTOR') or (user.rol == 'TUTOR' and instance.usuario.rol != 'ADOPTANTE'):
+            raise PermissionDenied('Valoración no autorizada.')
+        data = super().to_representation(instance)
+        if user.rol == 'TUTOR' and instance.autor_id != user.pk:
+            data.pop('autor_email', None)
+        return data
 
 
-# ============================================================
-# SEGUIMIENTO CONFIG / EVIDENCIAS
-# ============================================================
-class SeguimientoConfigSerializer(serializers.ModelSerializer):
-    mascota_nombre = serializers.CharField(source="solicitud.mascota.nombre", read_only=True)
-    adoptante_email = serializers.CharField(source="solicitud.perfil_adoptante.user.email", read_only=True)
-    tutor_email = serializers.CharField(source="solicitud.mascota.perfil_tutor.user.email", read_only=True)
-    estado_solicitud = serializers.CharField(source="solicitud.estado", read_only=True)
-
+class SeguimientoConfigSerializer(SafeModelSerializer):
+    frecuencia = FrequencyField(required=False,allow_null=True)
+    fecha_fin = serializers.DateField(read_only=True)
+    estado_seguimiento = serializers.SerializerMethodField()
+    mascota_nombre = serializers.CharField(source='solicitud.mascota.nombre',read_only=True)
+    adoptante_email = serializers.EmailField(source='solicitud.perfil_adoptante.user.email',read_only=True)
+    tutor_email = serializers.EmailField(source='solicitud.mascota.perfil_tutor.user.email',read_only=True)
+    estado_solicitud = serializers.CharField(source='solicitud.estado',read_only=True)
     class Meta:
         model = SeguimientoConfig
-        fields = [
-            "id",
-            "solicitud",
-            "activo",
-            "modo",
-            "frecuencia",
-            "inicio",
-            "proximo_envio",
-            "creado_en",
-            "actualizado_en",
-            "mascota_nombre",
-            "adoptante_email",
-            "tutor_email",
-            "estado_solicitud",
-        ]
-        read_only_fields = [
-            "inicio",
-            "proximo_envio",
-            "creado_en",
-            "actualizado_en",
-            "mascota_nombre",
-            "adoptante_email",
-            "tutor_email",
-            "estado_solicitud",
-        ]
+        fields = ('id','solicitud','activo','modo','frecuencia','inicio','proximo_envio','mascota_nombre','adoptante_email','tutor_email','estado_solicitud','fecha_fin','estado_seguimiento')
+        read_only_fields = ('inicio','proximo_envio')
+    def validate(self,attrs):
+        user = require_role(self,'TUTOR')
+        sol = attrs.get('solicitud',getattr(self.instance,'solicitud',None))
+        if not sol or not _solicitud_is_from_tutor(sol,user):
+            raise PermissionDenied('Solicitud ajena.')
+        if self.instance and sol.pk != self.instance.solicitud_id:
+            raise serializers.ValidationError('No se puede cambiar la solicitud.')
+        if sol.estado != 'APROBADA':
+            raise serializers.ValidationError('La solicitud debe estar aprobada.')
+        mode = attrs.get('modo',getattr(self.instance,'modo','MANUAL'))
+        freq = attrs.get('frecuencia',getattr(self.instance,'frecuencia',None))
+        if self.instance and self.instance.vencido():
+            raise serializers.ValidationError('El seguimiento ya finalizó.')
+        if mode == 'AUTO' and freq not in FREQUENCIES.values():
+            raise serializers.ValidationError({'frecuencia':'Obligatoria en modo automático.'})
+        if mode == 'MANUAL':
+            if attrs.get('frecuencia') is not None:
+                raise serializers.ValidationError({'frecuencia':'El modo manual no admite frecuencia.'})
+            attrs['frecuencia'] = None
+        if 'inicio' in self.initial_data or 'proximo_envio' in self.initial_data:
+            raise serializers.ValidationError('Las fechas se gestionan mediante las acciones del sistema.')
+        return attrs
+    def create(self,data):
+        data['perfil_tutor'] = _require_tutor_profile(require_role(self,'TUTOR'))
+        return super().create(data)
+    def update(self, instance, data):
+        instance = SeguimientoConfig.objects.select_for_update().get(pk=instance.pk)
+        user = require_role(self,'TUTOR')
+        if not _solicitud_is_from_tutor(instance.solicitud,user) or instance.vencido():
+            raise PermissionDenied('Seguimiento ajeno o finalizado.')
+        changed = any(getattr(instance,k) != v for k,v in data.items() if k in ('modo','frecuencia','activo'))
+        for k,v in data.items():
+            setattr(instance,k,v)
+        if changed:
+            instance.proximo_envio = next_followup(instance)
+        instance.save()
+        return instance
+
+    def get_estado_seguimiento(self, obj):
+        if obj.vencido(): return 'FINALIZADO'
+        if not obj.inicio: return 'CONFIGURADO'
+        return 'EN_CURSO' if obj.activo else 'SUSPENDIDO'
+
+    def to_representation(self,instance):
+        if not can_read_solicitud(self.context.get('request'),instance.solicitud):
+            raise PermissionDenied('Seguimiento no autorizado.')
+        return super().to_representation(instance)
+
+
+class SeguimientoInicioSerializer(SafeModelSerializer):
+    """Usar en la acción iniciar de la vista, con instance y context=request."""
+    class Meta:
+        model = SeguimientoConfig
+        fields = ('id',)
 
     def validate(self, attrs):
-        request = self.context.get("request")
-        if not request:
-            return attrs
-
-        if request.method in ("POST", "PUT", "PATCH"):
-            if getattr(request.user, "rol", None) != "TUTOR":
-                raise serializers.ValidationError("Solo un TUTOR puede configurar seguimiento.")
-
-        if self.instance and "solicitud" in attrs:
-            raise serializers.ValidationError(
-                {"solicitud": "No se puede cambiar la solicitud de una configuración existente."}
-            )
-
-        modo_final = (attrs.get("modo") or (self.instance.modo if self.instance else "")).upper()
-        freq_final = attrs.get("frecuencia", (self.instance.frecuencia if self.instance else None))
-
-        if modo_final == "AUTO" and not freq_final:
-            raise serializers.ValidationError({"frecuencia": "Obligatorio si modo es AUTO."})
-
-        if modo_final == "MANUAL":
-            attrs["frecuencia"] = None
-
-        solicitud = attrs.get("solicitud") or (self.instance.solicitud if self.instance else None)
-        if solicitud:
-            if solicitud.estado != "APROBADA":
-                raise serializers.ValidationError({"solicitud": "Solo se configura para solicitudes APROBADAS."})
-
-            perfil_tutor = getattr(request.user, "perfil_tutor", None)
-            if not perfil_tutor:
-                raise serializers.ValidationError("El usuario no tiene perfil de tutor.")
-
-            if solicitud.mascota.perfil_tutor_id != perfil_tutor.id:
-                raise serializers.ValidationError({"solicitud": "No puedes configurar seguimiento de esta mascota."})
-
+        user = require_role(self,'TUTOR')
+        if not self.instance or not _solicitud_is_from_tutor(self.instance.solicitud,user):
+            raise PermissionDenied('Seguimiento ajeno.')
+        if self.instance.inicio or self.instance.solicitud.estado != 'APROBADA':
+            raise serializers.ValidationError('No se puede iniciar nuevamente o sin aprobación.')
         return attrs
 
+    def update(self, instance, data):
+        cfg = SeguimientoConfig.objects.select_for_update().get(pk=instance.pk)
+        if cfg.inicio or cfg.solicitud.estado != 'APROBADA' or not _solicitud_is_from_tutor(cfg.solicitud,require_role(self,'TUTOR')):
+            raise serializers.ValidationError('No se puede iniciar este seguimiento.')
+        cfg.inicio = timezone.localdate()
+        cfg.activo = True
+        cfg.proximo_envio = next_followup(cfg, cfg.inicio)
+        cfg.save()
+        return cfg
 
-class SeguimientoSolicitudSerializer(serializers.ModelSerializer):
+
+class SeguimientoSolicitudSerializer(SafeModelSerializer):
+    solicitud = serializers.PrimaryKeyRelatedField(queryset=SolicitudAdopcion.objects.all(),write_only=True,required=False)
+    seguimiento = serializers.PrimaryKeyRelatedField(queryset=SeguimientoConfig.objects.all(),required=False)
+    imagen = serializers.FileField(write_only=True,required=False)
     imagen_url = serializers.SerializerMethodField()
     s3_url = serializers.SerializerMethodField()
-
+    fecha = serializers.DateTimeField(read_only=True)
     class Meta:
         model = SeguimientoSolicitud
-        fields = ["id", "solicitud", "fecha", "obs", "imagen", "imagen_url", "s3_url"]
-        read_only_fields = ["imagen_url", "s3_url"]
-
-    def get_imagen_url(self, obj):
-        if hasattr(obj, "imagen_url") and obj.imagen_url:
-            return obj.imagen_url
-        try:
-            return obj.imagen.url if obj.imagen else None
-        except Exception:
-            return None
-
-    def get_s3_url(self, obj):
-        return getattr(obj, "s3_url", None)
-
-    def validate(self, attrs):
-        request = self.context.get("request")
-        if not request:
-            return attrs
-
-        if getattr(request.user, "rol", None) != "ADOPTANTE":
-            raise serializers.ValidationError("Solo un ADOPTANTE puede subir evidencias.")
-
-        perfil_adoptante = getattr(request.user, "perfil_adoptante", None)
-        if not perfil_adoptante:
-            raise serializers.ValidationError("El usuario no tiene perfil de adoptante.")
-
-        solicitud = attrs.get("solicitud")
-        if not solicitud:
-            raise serializers.ValidationError({"solicitud": "Requerido."})
-
-        if solicitud.estado != "APROBADA":
-            raise serializers.ValidationError({"solicitud": "Solo si la solicitud está APROBADA."})
-
-        if solicitud.perfil_adoptante_id != perfil_adoptante.id:
-            raise serializers.ValidationError({"solicitud": "No tienes permiso sobre esta solicitud."})
-
-        cfg = getattr(solicitud, "seguimiento_config", None)
-        if not cfg or not cfg.activo or not cfg.inicio:
-            raise serializers.ValidationError("El seguimiento no está iniciado o no está activo.")
-
-        if cfg.vencido():
-            raise serializers.ValidationError("El seguimiento ya venció (máximo 1 año).")
-
-        fecha = attrs.get("fecha") or timezone.now().date()
-        if SeguimientoSolicitud.objects.filter(solicitud=solicitud, fecha=fecha).exists():
-            raise serializers.ValidationError({"fecha": "Ya existe una evidencia para esta solicitud en esa fecha."})
-
-        attrs["fecha"] = fecha
+        fields = ('id','solicitud','seguimiento','fecha','obs','imagen','imagen_url','s3_url')
+    def get_imagen_url(self,obj):
+        return checked_url(obj.s3_url,can_read_solicitud(self.context.get('request'),obj.seguimiento.solicitud))
+    def get_s3_url(self,obj):
+        return None  # Alias completado en to_representation.
+    def validate(self,attrs):
+        user = require_role(self,'ADOPTANTE')
+        if self.instance is not None:
+            raise PermissionDenied('Las evidencias enviadas no se modifican.')
+        sol = attrs.pop('solicitud',None)
+        cfg = attrs.get('seguimiento',getattr(self.instance,'seguimiento',None))
+        if sol:
+            try:
+                candidate = sol.seguimiento_config
+            except SeguimientoConfig.DoesNotExist as exc:
+                raise serializers.ValidationError('Seguimiento no configurado.') from exc
+            if cfg and cfg.pk != candidate.pk:
+                raise serializers.ValidationError('Solicitud y seguimiento no coinciden.')
+            cfg = candidate
+        if not cfg or not _solicitud_is_from_adoptante(cfg.solicitud,user):
+            raise PermissionDenied('Seguimiento ajeno.')
+        if self.instance and cfg.pk != self.instance.seguimiento_id:
+            raise serializers.ValidationError('No se puede reasignar una evidencia.')
+        if cfg.solicitud.estado != 'APROBADA' or not cfg.activo or not cfg.inicio or cfg.vencido():
+            raise serializers.ValidationError('El seguimiento debe estar iniciado, aprobado y activo.')
+        if not self.instance and not attrs.get('imagen'):
+            raise serializers.ValidationError({'imagen':'La evidencia es obligatoria.'})
+        attrs['seguimiento'] = cfg
         return attrs
+    def _upload(self,data,cfg):
+        file = data.pop('imagen',None)
+        if file:
+            data['s3_url'] = upload(file,'seguimientos',scope_id=cfg.pk,image_only=True)
+        return data
+    def create(self,data):
+        user = require_role(self,'ADOPTANTE')
+        cfg = SeguimientoConfig.objects.select_for_update().get(pk=data['seguimiento'].pk)
+        if not _solicitud_is_from_adoptante(cfg.solicitud,user) or cfg.solicitud.estado != 'APROBADA' or not cfg.activo or not cfg.inicio or cfg.vencido():
+            raise PermissionDenied('Seguimiento no autorizado o finalizado.')
+        data['seguimiento'] = cfg
+        return super().create(self._upload(data,cfg))
+    def update(self,instance,data):
+        raise PermissionDenied('Las evidencias enviadas no se modifican.')
+    def to_representation(self,instance):
+        if not can_read_solicitud(self.context.get('request'),instance.seguimiento.solicitud):
+            raise PermissionDenied('Evidencia no autorizada.')
+        data = super().to_representation(instance)
+        data['solicitud'] = instance.seguimiento.solicitud_id
+        data['s3_url'] = data['imagen_url']
+        return data
 
 
-# ============================================================
-# PERFILES (LISTAS PARA VALORACIONES)
-# ============================================================
-class PerfilTutorListSerializer(serializers.ModelSerializer):
+def profile_user(user, *, include_email=False):
+    data = {'id':user.pk,'perfil_usuario':{'nombres':user.nombres,'apellidos':user.apellidos}}
+    if include_email:
+        data.update(email=user.email,username=user.email.split('@')[0])
+    return data
+
+
+class PerfilTutorListSerializer(ReadOnlySerializer):
     user = serializers.SerializerMethodField()
-
     class Meta:
         model = PerfilTutor
-        fields = ["id", "nit", "user"]
+        fields = ('id','nit','user')
+    def get_user(self,obj):
+        req = self.context.get('request')
+        return profile_user(obj.user,include_email=bool(_get_rol(req)=='ADMIN' or (_get_rol(req) and req.user.pk==obj.user_id)))
+    def to_representation(self,instance):
+        req = self.context.get('request')
+        user = _require_auth(req)
+        if user.rol != 'ADMIN' and user.pk != instance.user_id:
+            raise PermissionDenied('Perfil de tutor ajeno.')
+        data = super().to_representation(instance)
+        if _get_rol(req) != 'ADMIN' and not (_get_rol(req) and req.user.pk==instance.user_id):
+            data.pop('nit',None)
+        return data
 
-    def get_user(self, obj):
-        u = obj.user
-        username = (u.email or "").split("@")[0]
-        return {
-            "id": u.id,
-            "username": username,
-            "email": u.email,
-            "perfil_usuario": {"nombres": u.nombres, "apellidos": u.apellidos},
-        }
 
-
-class PerfilAdoptanteListSerializer(serializers.ModelSerializer):
+class PerfilAdoptanteListSerializer(ReadOnlySerializer):
     user = serializers.SerializerMethodField()
-
-    # ✅ compatibilidad: algunos frontends viejos esperan "foto_factura_s3"
     foto_factura_s3 = serializers.SerializerMethodField()
-
     class Meta:
         model = PerfilAdoptante
-        fields = ["id", "ci", "tiene_patio", "foto_factura_s3", "user"]
-
-    def get_foto_factura_s3(self, obj):
-        # alias -> recibo luz
-        return getattr(obj, "foto_recibo_luz_s3", "") or getattr(obj, "foto_factura_s3", "")
-
-    def get_user(self, obj):
-        u = obj.user
-        username = (u.email or "").split("@")[0]
-        return {
-            "id": u.id,
-            "username": username,
-            "email": u.email,
-            "perfil_usuario": {"nombres": u.nombres, "apellidos": u.apellidos},
-        }
+        fields = ('id','ci','tiene_patio','ocupacion','direccion','fecha_nacimiento','sexo','foto_factura_s3','user')
+    def get_user(self,obj):
+        return profile_user(obj.user,include_email=can_read_profile(self.context.get('request'),obj))
+    def get_foto_factura_s3(self,obj):
+        return checked_url(obj.foto_recibo_luz_s3,can_read_documents(self.context.get('request'),obj))
+    def to_representation(self,instance):
+        if not can_read_profile(self.context.get('request'),instance):
+            raise PermissionDenied('Perfil no autorizado.')
+        data = super().to_representation(instance)
+        if not can_read_documents(self.context.get('request'),instance):
+            for key in ('ci','direccion','foto_factura_s3'):
+                data.pop(key,None)
+        return data
 
 
-# ============================================================
-# REPORTES (STATS)
-# ============================================================
+class AdministradorSerializer(SafeModelSerializer):
+    class Meta:
+        model = Administrador
+        fields = ('id','nit')
+
+    def validate(self,attrs):
+        user = require_role(self,'ADMIN')
+        if self.instance and self.instance.user_id != user.pk:
+            raise PermissionDenied('Perfil ajeno.')
+        return attrs
+
+    def create(self,data):
+        user = UserModel.objects.select_for_update().get(pk=require_role(self,'ADMIN').pk)
+        if Administrador.objects.filter(user=user).exists():
+            raise serializers.ValidationError('Ya existe un perfil.')
+        return super().create(dict(data,user=user))
+
+    def to_representation(self,instance):
+        require_role(self,'ADMIN')
+        return super().to_representation(instance)
+
+
+class PerfilTutorSerializer(SafeModelSerializer):
+    class Meta:
+        model = PerfilTutor
+        fields = ('id','nit')
+
+    def validate(self, attrs):
+        user = require_role(self,'TUTOR')
+        if self.instance and self.instance.user_id != user.pk:
+            raise PermissionDenied('Perfil ajeno.')
+        return attrs
+
+    def create(self,data):
+        user = UserModel.objects.select_for_update().get(pk=require_role(self,'TUTOR').pk)
+        if PerfilTutor.objects.filter(user=user).exists():
+            raise serializers.ValidationError('Ya existe un perfil.')
+        return super().create(dict(data,user=user))
+
+    def to_representation(self,instance):
+        user = require_role(self,'TUTOR','ADMIN')
+        if user.rol != 'ADMIN' and user.pk != instance.user_id:
+            raise PermissionDenied('Perfil ajeno.')
+        return super().to_representation(instance)
+
+
+class PerfilAdoptanteSerializer(SafeModelSerializer):
+    ci_file = serializers.FileField(write_only=True,required=False)
+    recibo_luz_file = serializers.FileField(write_only=True,required=False)
+    domicilio_file = serializers.FileField(write_only=True,required=False)
+    croquis_file = serializers.FileField(write_only=True,required=False)
+    class Meta:
+        model = PerfilAdoptante
+        fields = ('id','ci','tiene_patio','ocupacion','direccion','fecha_nacimiento','sexo','ci_file','recibo_luz_file','domicilio_file','croquis_file')
+
+    def validate(self,attrs):
+        user = require_role(self,'ADOPTANTE')
+        if self.instance and self.instance.user_id != user.pk:
+            raise PermissionDenied('Perfil ajeno.')
+        if 'ci' in attrs:
+            attrs['ci'] = normalized_text(attrs['ci']).replace(' ','').upper()
+        errors = {}
+        for key in ('ci', 'ocupacion', 'direccion', 'fecha_nacimiento', 'sexo'):
+            value = attrs.get(key, getattr(self.instance, key, None))
+            if not value or (isinstance(value, str) and not value.strip()):
+                errors[key] = 'Este campo es obligatorio.'
+        if self.instance is None and ('tiene_patio' not in self.initial_data or attrs.get('tiene_patio') is None):
+            errors['tiene_patio'] = 'Seleccione Sí o No.'
+        for key, field in {'ci_file':'foto_ci_s3', 'recibo_luz_file':'foto_recibo_luz_s3', 'domicilio_file':'foto_domicilio_s3', 'croquis_file':'foto_croquis_s3'}.items():
+            if attrs.get(key):
+                try:
+                    validate_upload(attrs[key])
+                except serializers.ValidationError as exc:
+                    errors[key] = exc.detail
+            elif not getattr(self.instance, field, None):
+                errors[key] = 'Este documento es obligatorio.'
+        if not user.foto_perfil_s3:
+            errors['foto_perfil_file'] = 'Complete primero su fotografía de perfil.'
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
+
+    def _files(self,data):
+        for name,field in {'ci_file':'foto_ci_s3','recibo_luz_file':'foto_recibo_luz_s3','domicilio_file':'foto_domicilio_s3','croquis_file':'foto_croquis_s3'}.items():
+            file = data.pop(name,None)
+            if file: data[field] = upload(file,'adoptantes')
+        return data
+
+    def create(self,data):
+        user = UserModel.objects.select_for_update().get(pk=require_role(self,'ADOPTANTE').pk)
+        if PerfilAdoptante.objects.filter(user=user).exists():
+            raise serializers.ValidationError('Ya existe un perfil.')
+        return super().create(self._files(dict(data,user=user)))
+
+    def update(self,instance,data):
+        return super().update(instance,self._files(data))
+
+    def to_representation(self,instance):
+        request = self.context.get('request')
+        if not can_read_profile(request,instance):
+            raise PermissionDenied('Perfil ajeno.')
+        data = super().to_representation(instance)
+        if can_read_documents(request,instance):
+            for key in ('foto_ci_s3','foto_recibo_luz_s3','foto_domicilio_s3','foto_croquis_s3'):
+                data[key] = checked_url(getattr(instance,key),True)
+        else:
+            data.pop('ci',None)
+            data.pop('direccion',None)
+        return data
+
+
 class MascotasTopRazaSerializer(serializers.Serializer):
     especie__nombre = serializers.CharField()
     raza__nombre = serializers.CharField(allow_null=True)
@@ -1382,12 +1168,10 @@ class SolicitudesPorTutorSerializer(serializers.Serializer):
     mascota__perfil_tutor__user__email = serializers.EmailField()
     mascota__perfil_tutor__user__nombres = serializers.CharField()
     mascota__perfil_tutor__user__apellidos = serializers.CharField()
-
     total = serializers.IntegerField()
     aprobadas = serializers.IntegerField()
     rechazadas = serializers.IntegerField()
     pendientes = serializers.IntegerField()
-
     tasa_aprobacion = serializers.FloatField()
     tasa_rechazo = serializers.FloatField()
 
@@ -1405,7 +1189,7 @@ class SeguimientoCumplimientoDetalleSerializer(serializers.Serializer):
     adoptante = serializers.CharField()
     frecuencia = serializers.CharField(allow_null=True)
     ultimo_envio = serializers.CharField(allow_null=True)
-    estado = serializers.ChoiceField(choices=["AL_DIA", "ATRASADO"])
+    estado = serializers.ChoiceField(choices=['AL_DIA','ATRASADO'])
 
 
 class SeguimientoCumplimientoResponseSerializer(serializers.Serializer):

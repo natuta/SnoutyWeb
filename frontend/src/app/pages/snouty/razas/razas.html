@@ -1,5 +1,4 @@
 <p-toast></p-toast>
-
 <div class="snouty-bg">
   <div class="snouty-content">
     <div class="glass-card">
@@ -7,10 +6,9 @@
         <div class="title-block">
           <h2>Gestión de Razas</h2>
           <small class="muted">
-            Administra las razas por especie (solo ADMIN puede crear/eliminar).
+            Administra las razas registradas por especie.
           </small>
         </div>
-
         <button
           *ngIf="isAdmin"
           pButton
@@ -18,225 +16,369 @@
           icon="pi pi-plus"
           label="Nueva raza"
           (click)="openNew()"
-          pRipple
+          [disabled]="busy || !!loadError || !especies.length"
         ></button>
       </div>
-
-      <div class="spinner-row" *ngIf="loadingRazas || loadingEspecies">
-        <p-progressSpinner></p-progressSpinner>
-        <div class="muted" style="margin-top: 0.75rem;">Cargando datos...</div>
+      <div
+        *ngIf="!isAdmin"
+        class="error-box"
+        role="alert"
+      >
+        <i
+          class="pi pi-lock"
+          aria-hidden="true"
+        ></i>
+        Solo el administrador puede acceder a este módulo.
       </div>
-
-      <div class="table-wrap" *ngIf="!loadingRazas && !loadingEspecies">
-        <p-table
-          #table
-          [value]="razas"
-          [paginator]="true"
-          [rows]="10"
-          dataKey="id"
-          [rowsPerPageOptions]="[10, 20, 50]"
-          [globalFilterFields]="['nombre']"
-          [tableStyle]="{ 'min-width': '50rem' }"
+      <ng-container *ngIf="isAdmin">
+        <div
+          *ngIf="loadError"
+          class="error-box"
+          role="alert"
         >
-          <ng-template pTemplate="caption">
-            <div class="search-row">
-              <span class="muted" style="font-weight: 800;">
-                Total: {{ razas.length }}
-              </span>
-
-              <span class="p-input-icon-left" style="flex: 1; min-width: 240px;">
-                <i class="pi pi-search"></i>
-                <input
-                  pInputText
-                  type="text"
-                  placeholder="Buscar por nombre..."
-                  (input)="table.filterGlobal($any($event.target).value, 'contains')"
-                />
-              </span>
-
-              <p-tag
-                value="ADMIN"
-                severity="success"
-                *ngIf="isAdmin"
-                styleClass="ml-2"
-              ></p-tag>
-
-              <p-tag
-                value="Solo lectura"
-                severity="info"
-                *ngIf="!isAdmin"
-                styleClass="ml-2"
-              ></p-tag>
-            </div>
-          </ng-template>
-
-          <ng-template pTemplate="header">
-            <tr>
-              <th style="width: 6rem;">ID</th>
-              <th>Especie</th>
-              <th>Nombre</th>
-              <th style="width: 8rem;" *ngIf="isAdmin" class="center">Acciones</th>
-            </tr>
-          </ng-template>
-
-          <ng-template pTemplate="body" let-row>
-            <tr>
-              <td class="muted" style="font-weight: 900;">#{{ row.id }}</td>
-              <td style="font-weight: 800;">{{ nombreEspecie(row.especie_id) }}</td>
-              <td>{{ row.nombre }}</td>
-
-              <td *ngIf="isAdmin" class="center">
-                <button
-                  pButton
-                  icon="pi pi-trash"
-                  rounded
-                  text
-                  severity="danger"
-                  pTooltip="Eliminar"
-                  tooltipPosition="top"
-                  (click)="openDeleteConfirm(row)"
-                ></button>
-              </td>
-            </tr>
-          </ng-template>
-
-          <ng-template pTemplate="emptymessage">
-            <tr>
-              <td [attr.colspan]="isAdmin ? 4 : 3" class="center">
-                <div style="padding: 1rem;" class="muted">
-                  No hay razas registradas.
+          <i
+            class="pi pi-exclamation-circle"
+            aria-hidden="true"
+          ></i>
+          <span>{{ loadError }}</span>
+          <button
+            pButton
+            type="button"
+            icon="pi pi-refresh"
+            label="Reintentar"
+            class="p-button-text"
+            (click)="loadData()"
+            [disabled]="busy"
+          ></button>
+        </div>
+        <div
+          class="spinner-row"
+          *ngIf="loading"
+          role="status"
+        >
+          <p-progressSpinner></p-progressSpinner>
+          <div
+            class="muted"
+            style="margin-top:.75rem;"
+          >
+            Cargando datos...
+          </div>
+        </div>
+        <div
+          class="table-wrap"
+          *ngIf="!loading"
+        >
+          <p-table
+            #table
+            class="snouty-table"
+            [value]="razas"
+            [paginator]="true"
+            [rows]="10"
+            dataKey="id"
+            [rowsPerPageOptions]="[10, 20, 50]"
+            [globalFilterFields]="['nombre']"
+            [tableStyle]="{ 'min-width': '50rem' }"
+          >
+            <ng-template pTemplate="caption">
+              <div class="search-row">
+                <span
+                  class="muted"
+                  style="font-weight:800;"
+                >
+                  Total: {{ razas.length }}
+                </span>
+                <div
+                  style="
+                    display:flex;
+                    align-items:center;
+                    gap:.5rem;
+                    flex:1;
+                    min-width:240px;
+                  "
+                >
+                  <i
+                    class="pi pi-search"
+                    aria-hidden="true"
+                  ></i>
+                  <input
+                    pInputText
+                    type="text"
+                    placeholder="Buscar por nombre..."
+                    aria-label="Buscar raza por nombre"
+                    (input)="applyGlobalFilter($event)"
+                    class="w-full"
+                  />
                 </div>
-              </td>
-            </tr>
-          </ng-template>
-        </p-table>
-      </div>
+                <p-tag
+                  value="ADMIN"
+                  severity="success"
+                  styleClass="ml-2"
+                ></p-tag>
+              </div>
+            </ng-template>
+            <ng-template pTemplate="header">
+              <tr>
+                <th style="width:6rem;">
+                  ID
+                </th>
+                <th>Especie</th>
+                <th>Nombre</th>
+                <th
+                  style="width:8rem;"
+                  class="center"
+                >
+                  Acciones
+                </th>
+              </tr>
+            </ng-template>
+            <ng-template pTemplate="body" let-row>
+              <tr>
+                <td
+                  class="muted"
+                  style="font-weight:900;"
+                >
+                  #{{ row.id }}
+                </td>
+                <td style="font-weight:800;">
+                  {{ nombreEspecie(row.especie_id) }}
+                </td>
+                <td>{{ row.nombre }}</td>
+                <td class="center">
+                  <div class="row-actions">
+                    <button
+                      pButton
+                      type="button"
+                      icon="pi pi-pencil"
+                      rounded
+                      text
+                      severity="secondary"
+                      pTooltip="Editar"
+                      tooltipPosition="top"
+                      aria-label="Editar raza"
+                      (click)="edit(row)"
+                      [disabled]="busy"
+                    ></button>
+                    <button
+                      pButton
+                      type="button"
+                      icon="pi pi-trash"
+                      rounded
+                      text
+                      severity="danger"
+                      pTooltip="Eliminar"
+                      tooltipPosition="top"
+                      aria-label="Eliminar raza"
+                      (click)="openDeleteConfirm(row)"
+                      [disabled]="busy"
+                    ></button>
+                  </div>
+                </td>
+              </tr>
+            </ng-template>
+            <ng-template pTemplate="emptymessage">
+              <tr>
+                <td colspan="4" class="center">
+                  <div
+                    style="padding:1rem;"
+                    class="muted"
+                  >
+                    {{
+                      loadError
+                        ? 'No se pudo cargar la lista.'
+                        : 'No hay razas registradas.'
+                    }}
+                  </div>
+                </td>
+              </tr>
+            </ng-template>
+          </p-table>
+        </div>
+      </ng-container>
     </div>
   </div>
 </div>
-
-<!-- ✅ Dialog: nueva raza -->
 <p-dialog
+  *ngIf="isAdmin"
   [(visible)]="dialogVisible"
   [modal]="true"
   [closable]="false"
   [draggable]="false"
   [dismissableMask]="false"
-  [breakpoints]="{ '1200px': '40vw', '960px': '55vw', '640px': '92vw' }"
-  [style]="{ width: '32vw', maxWidth: '520px' }"
+  [closeOnEscape]="false"
+  [breakpoints]="{
+    '1200px': '40vw',
+    '960px': '55vw',
+    '640px': '92vw'
+  }"
+  [style]="{
+    width: '32vw',
+    maxWidth: '520px'
+  }"
   [baseZIndex]="10000"
-  header="Nueva raza"
-  styleClass="glass-dialog"
+  [header]="editingId === null
+    ? 'Nueva raza'
+    : 'Editar raza'"
+  styleClass="white-dialog"
 >
-  <form [formGroup]="form" class="dialog-grid">
+  <form
+    [formGroup]="form"
+    class="dialog-grid"
+    (ngSubmit)="save()"
+  >
+    <div
+      *ngIf="editingId !== null"
+      class="muted"
+    >
+      ID de raza: <strong>{{ editingId }}</strong>
+    </div>
     <div class="field-col">
-      <label>Especie <span class="help-error">*</span></label>
-
+      <label for="especieRaza">
+        Especie
+        <span class="help-error">*</span>
+      </label>
       <p-select
+        inputId="especieRaza"
         [options]="especies"
         optionLabel="nombre"
         optionValue="id"
-        formControlName="especie_id"
+        formControlName="especie"
         placeholder="Seleccione especie"
         styleClass="snouty-select"
-        panelStyleClass="snouty-select-panel"
         appendTo="body"
+        [filter]="true"
+        filterBy="nombre"
+        [showClear]="true"
       ></p-select>
-
-      <small class="help-error" *ngIf="f['especie_id'].invalid && f['especie_id'].touched">
+      <small
+        class="help-error"
+        *ngIf="f.especie.invalid && f.especie.touched"
+      >
         {{ especieError() }}
       </small>
     </div>
-
     <div class="field-col">
-      <label>Nombre de la raza <span class="help-error">*</span></label>
-
+      <label for="nombreRaza">
+        Nombre de la raza
+        <span class="help-error">*</span>
+      </label>
       <input
+        id="nombreRaza"
         pInputText
+        type="text"
         formControlName="nombre"
         placeholder="Ej: Pastor Alemán"
-        maxlength="80"
+        [maxlength]="MAX_NOMBRE"
+        autocomplete="off"
+        aria-required="true"
       />
-
-      <small class="help-error" *ngIf="f['nombre'].invalid && f['nombre'].touched">
+      <small
+        class="help-error"
+        *ngIf="f.nombre.invalid && f.nombre.touched"
+      >
         {{ nombreError() }}
       </small>
-
-      <small class="muted" *ngIf="f['nombre'].valid && f['nombre'].touched">
-        Máximo 80 caracteres.
+      <small class="muted">
+        Máximo {{ MAX_NOMBRE }} caracteres.
       </small>
     </div>
+    <div
+      *ngIf="formError"
+      class="error-box"
+      role="alert"
+    >
+      <i
+        class="pi pi-exclamation-circle"
+        aria-hidden="true"
+      ></i>
+      <span>{{ formError }}</span>
+    </div>
   </form>
-
   <ng-template pTemplate="footer">
     <div class="actions-right">
       <button
         pButton
+        type="button"
         label="Cancelar"
         icon="pi pi-times"
         class="p-button-text"
-        type="button"
         (click)="closeDialog()"
         [disabled]="saving"
       ></button>
-
       <button
         pButton
-        label="Guardar"
-        icon="pi pi-check"
         type="button"
+        [label]="editingId === null
+          ? 'Guardar'
+          : 'Actualizar'"
+        icon="pi pi-check"
         (click)="save()"
-        [disabled]="saving"
+        [loading]="saving"
+        [disabled]="!isAdmin || busy || form.invalid"
       ></button>
     </div>
   </ng-template>
 </p-dialog>
-
-<!-- ✅ Dialog: confirm delete -->
 <p-dialog
+  *ngIf="isAdmin"
   [(visible)]="confirmVisible"
   [modal]="true"
   [closable]="false"
   [draggable]="false"
   [dismissableMask]="false"
-  [style]="{ width: '380px', maxWidth: '92vw' }"
+  [closeOnEscape]="false"
+  [style]="{
+    width: '380px',
+    maxWidth: '92vw'
+  }"
   [baseZIndex]="11000"
   header="Confirmar eliminación"
-  styleClass="glass-dialog"
+  styleClass="white-dialog"
 >
-  <div class="center" style="display: grid; gap: 0.75rem;">
-    <i class="pi pi-exclamation-triangle" style="font-size: 2rem;"></i>
-
-    <div>
-      ¿Seguro que deseas eliminar la raza<br />
-      <strong>"{{ razaToDelete?.nombre }}"</strong>?
+  <div
+    class="center"
+    style="display:grid;gap:.75rem;"
+  >
+    <i
+      class="pi pi-exclamation-triangle"
+      style="font-size:2rem;"
+      aria-hidden="true"
+    ></i>
+    <div *ngIf="razaToDelete as raza">
+      ¿Seguro que deseas eliminar la raza
+      <strong>"{{ raza.nombre }}"</strong>?
+      <p class="muted">
+        Especie:
+        {{ nombreEspecie(raza.especie_id) }}
+      </p>
     </div>
-
-    <small *ngIf="deleteError" class="help-error">
+    <small
+      *ngIf="deleteError"
+      class="help-error"
+      role="alert"
+    >
       {{ deleteError }}
     </small>
   </div>
-
   <ng-template pTemplate="footer">
     <div class="actions-right">
       <button
         pButton
+        type="button"
         label="Cancelar"
         icon="pi pi-times"
         class="p-button-text"
-        type="button"
         (click)="cancelDelete()"
         [disabled]="deleting"
       ></button>
-
       <button
         pButton
+        type="button"
         label="Eliminar"
         icon="pi pi-trash"
         severity="danger"
-        type="button"
         (click)="confirmDelete()"
-        [disabled]="deleting"
+        [loading]="deleting"
+        [disabled]="!isAdmin || busy || !razaToDelete"
       ></button>
     </div>
   </ng-template>

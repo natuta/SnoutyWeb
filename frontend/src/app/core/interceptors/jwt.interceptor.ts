@@ -1,222 +1,84 @@
-
-import {
-  HttpClient,
-  HttpErrorResponse,
-  HttpEvent,
-  HttpHandlerFn,
-  HttpInterceptorFn,
-  HttpRequest
-} from '@angular/common/http';
-
+import { HttpClient, HttpErrorResponse, HttpEvent, HttpInterceptorFn, HttpRequest } from '@angular/common/http';
+import { DOCUMENT } from '@angular/common';
 import { inject } from '@angular/core';
-import { Router } from '@angular/router';
-
-import {
-  catchError,
-  finalize,
-  Observable,
-  shareReplay,
-  switchMap,
-  throwError
-} from 'rxjs';
-
+import { catchError, finalize, map, Observable, shareReplay, switchMap, throwError } from 'rxjs';
 import { AuthService } from '../../pages/auth/services/auth.service';
+import { environment } from '../../../environments/environment';
 
-// ============================================================
-// CONFIGURACIÓN
-// ============================================================
+interface RefreshResponse { access: string; refresh?: string; }
+interface PendingRefresh { generation: number; refreshToken: string; request$: Observable<string>; }
+const API_BASE = environment.apiUrl.replace(/\/+$/, '');
+const PUBLIC_ENDPOINTS = new Set(['/token', '/token/refresh', '/registro', '/auth/password-reset', '/auth/password-reset-confirm']);
+let pendingRefresh: PendingRefresh | null = null;
 
-const API_BASE = 'https://snoutyweb.onrender.com';
-
-interface RefreshResponse {
-  access: string;
-  refresh?: string;
+function getApiPath(requestUrl: string, baseUri: string): string | null {
+  try {
+    const api = new URL(API_BASE, baseUri);
+    const request = new URL(requestUrl, baseUri);
+    const basePath = api.pathname.replace(/\/+$/, '');
+    if (request.origin !== api.origin || request.username || request.password || !request.pathname.startsWith(`${basePath}/`)) return null;
+    return request.pathname.slice(basePath.length).replace(/\/+$/, '');
+  } catch { return null; }
 }
-
-// Una sola renovación compartida
-let refreshRequest$: Observable<string> | null = null;
-
-// ============================================================
-// INTERCEPTOR JWT
-// ============================================================
-
-export const jwtInterceptor: HttpInterceptorFn = (
-  req: HttpRequest<unknown>,
-  next: HttpHandlerFn
-): Observable<HttpEvent<unknown>> => {
-
-  const authService = inject(AuthService);
+function isValidToken(token: unknown): token is string {
+  return typeof token === 'string' && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token);
+}
+function withToken(request: HttpRequest<unknown>, token: string): HttpRequest<unknown> {
+  return request.clone({ setHeaders: { Authorization: `Bearer ${token}` } });
+}
+export const jwtInterceptor: HttpInterceptorFn = (req, next): Observable<HttpEvent<unknown>> => {
+  const auth = inject(AuthService);
   const http = inject(HttpClient);
-  const router = inject(Router);
+  const document = inject(DOCUMENT);
+  const path = getApiPath(req.url, document.baseURI);
+  if (path === null) return next(req);
+  if (PUBLIC_ENDPOINTS.has(path)) return next(req.clone({ headers: req.headers.delete('Authorization') }));
 
-  // ==========================================================
-  // IDENTIFICAR PETICIONES DE AUTENTICACIÓN
-  // ==========================================================
-
-  const isAuthUrl =
-    req.url.includes('/api/token/') ||
-    req.url.includes('/api/token/refresh/');
-
-  // ==========================================================
-  // IDENTIFICAR API
-  // ==========================================================
-
-  const isApi =
-    req.url.startsWith('/api/') ||
-    req.url.startsWith('http://127.0.0.1:8000/api/') ||
-    req.url.startsWith('http://localhost:8000/api/') ||
-    req.url.startsWith(`${API_BASE}/api/`);
-
-  // ==========================================================
-  // ADJUNTAR ACCESS TOKEN
-  // ==========================================================
-
-  const token = authService.getAccessToken();
-
-  const authReq =
-    token && isApi && !isAuthUrl
-      ? req.clone({
-          setHeaders: {
-            Authorization: `Bearer ${token}`
-          }
-        })
-      : req;
-
-  // ==========================================================
-  // EJECUTAR PETICIÓN
-  // ==========================================================
-
-  return next(authReq).pipe(
-
-    catchError((error: HttpErrorResponse) => {
-
-      if (
-        error.status !== 401 ||
-        !isApi ||
-        isAuthUrl
-      ) {
+  const generation = auth.getSessionGeneration();
+  const access = auth.getAccessToken();
+  const sameSession = () => auth.getSessionGeneration() === generation;
+  const closeSession = () => { if (sameSession()) auth.expireSession(generation); };
+  const retry = (token: string) => {
+    if (!sameSession()) return throwError(() => new Error('La sesión cambió.'));
+    return next(withToken(req, token)).pipe(catchError((error: unknown) => {
+      if (error instanceof HttpErrorResponse && error.status === 401 && auth.getAccessToken() === token) closeSession();
+      return throwError(() => error);
+    }));
+  };
+  return next(isValidToken(access) ? withToken(req, access) : req).pipe(
+    catchError((error: unknown) => {
+      if (!(error instanceof HttpErrorResponse) || error.status !== 401 || !sameSession()) return throwError(() => error);
+      const current = auth.getAccessToken();
+      if (isValidToken(current) && current !== access && auth.isLoggedIn()) return retry(current);
+      const refresh = auth.getRefreshToken();
+      if (!isValidToken(refresh) || !auth.isLoggedIn()) {
+        closeSession();
         return throwError(() => error);
       }
-
-      // ======================================================
-      // COMPROBAR SI LA PETICIÓN USÓ UN TOKEN ANTIGUO
-      // ======================================================
-
-      const currentToken = authService.getAccessToken();
-
-      if (
-        token &&
-        currentToken &&
-        token !== currentToken
-      ) {
-        return next(
-          req.clone({
-            setHeaders: {
-              Authorization: `Bearer ${currentToken}`
-            }
-          })
-        );
+      if (!pendingRefresh || pendingRefresh.generation !== generation || pendingRefresh.refreshToken !== refresh) {
+        const state: PendingRefresh = {
+          generation, refreshToken: refresh,
+          request$: http.post<RefreshResponse>(`${API_BASE}/token/refresh/`, { refresh }).pipe(
+            map(response => {
+              if (!sameSession() || auth.getRefreshToken() !== refresh) throw new Error('La sesión cambió durante la renovación.');
+              if (!response || !isValidToken(response.access) || (response.refresh !== undefined && !isValidToken(response.refresh))) throw new Error('Respuesta de renovación inválida.');
+              if (response.refresh) auth.setRefreshToken(response.refresh);
+              auth.setAccessToken(response.access);
+              return response.access;
+            }),
+            catchError((err: unknown) => {
+              // Una respuesta antigua no debe cerrar una nueva sesión.
+              // Los errores temporales de red no invalidan por sí mismos el refresh.
+              if (!(err instanceof HttpErrorResponse) || [400, 401, 403].includes(err.status)) closeSession();
+              return throwError(() => err);
+            }),
+            finalize(() => { if (pendingRefresh === state) pendingRefresh = null; }),
+            shareReplay({ bufferSize: 1, refCount: false })
+          )
+        };
+        pendingRefresh = state;
       }
-
-      // ======================================================
-      // OBTENER REFRESH TOKEN
-      // ======================================================
-
-      const refreshToken = authService.getRefreshToken();
-
-      if (!refreshToken) {
-
-        authService.clearSession();
-
-        router.navigate(['/auth/login']);
-
-        return throwError(() => error);
-      }
-
-      // ======================================================
-      // CREAR UNA SOLA RENOVACIÓN PARA TODAS LAS PETICIONES
-      // ======================================================
-
-      if (!refreshRequest$) {
-
-        refreshRequest$ = http.post<RefreshResponse>(
-          `${API_BASE}/api/token/refresh/`,
-          {
-            refresh: refreshToken
-          }
-        ).pipe(
-
-          switchMap((response) => {
-
-            if (!response.access) {
-              return throwError(
-                () => new Error(
-                  'No se recibió un nuevo access token.'
-                )
-              );
-            }
-
-            // Actualizar token de acceso
-            authService.setAccessToken(response.access);
-
-            // Actualizar refresh token rotado
-            if (response.refresh) {
-              authService.setRefreshToken(response.refresh);
-            }
-
-            return new Observable<string>((observer) => {
-              observer.next(response.access);
-              observer.complete();
-            });
-          }),
-
-          catchError((refreshError) => {
-
-            console.error(
-              'Error renovando sesión:',
-              refreshError
-            );
-
-            // Si el usuario ya inició otra sesión,
-            // no borrar los tokens nuevos.
-            if (
-              authService.getRefreshToken() === refreshToken
-            ) {
-              authService.clearSession();
-              router.navigate(['/auth/login']);
-            }
-
-            return throwError(() => refreshError);
-          }),
-
-          finalize(() => {
-            refreshRequest$ = null;
-          }),
-
-          shareReplay({
-            bufferSize: 1,
-            refCount: false
-          })
-        );
-      }
-
-      // ======================================================
-      // ESPERAR LA RENOVACIÓN Y REPETIR LA PETICIÓN
-      // ======================================================
-
-      return refreshRequest$.pipe(
-
-        switchMap((newAccessToken) => {
-
-          const retryReq = req.clone({
-            setHeaders: {
-              Authorization: `Bearer ${newAccessToken}`
-            }
-          });
-
-          return next(retryReq);
-        })
-      );
+      return pendingRefresh.request$.pipe(switchMap(token => retry(token)));
     })
   );
 };

@@ -1,52 +1,30 @@
-import os
-import base64
+"""Notificar al tutor únicamente tras confirmar una evidencia nueva."""
 import logging
 
-from email.mime.text import MIMEText
-from google.auth.transport.requests import Request
-from google.auth.exceptions import RefreshError
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
+from django.db import transaction
+from django.db.models.signals import post_save
+from django.dispatch import receiver
+
+from .emails import send_email_tutor_evidencia
+from .models import SeguimientoSolicitud
 
 logger = logging.getLogger(__name__)
 
-SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
-TOKEN_PATH = "token.json"
 
-
-def send_gmail(to_email, subject, body):
-    if not to_email:
-        logger.warning("send_gmail llamado sin destinatario.")
-        return False
-
-    creds = None
-
-    if os.path.exists(TOKEN_PATH):
-        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
-
-    if not creds:
-        raise Exception("No se encontró token.json válido para Gmail.")
-
+def _notificar_evidencia(pk, using):
     try:
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(TOKEN_PATH, "w", encoding="utf-8") as token_file:
-                token_file.write(creds.to_json())
-    except RefreshError as e:
-        logger.exception("No se pudieron refrescar las credenciales de Gmail: %s", e)
-        raise Exception(f"Credenciales de Gmail inválidas o expiradas: {e}")
+        evidencia = SeguimientoSolicitud.objects.using(using).select_related(
+            'seguimiento__solicitud__mascota', 'seguimiento__perfil_tutor__user'
+        ).get(pk=pk)
+        if send_email_tutor_evidencia(evidencia) is not True:
+            logger.warning('SMTP no confirmó la notificación de evidencia id=%s.', pk)
+    except Exception as exc:
+        # El registro ya fue confirmado; un fallo de correo no invalida la evidencia.
+        logger.error('Fallo de notificación de evidencia id=%s (%s).', pk, type(exc).__name__)
 
-    service = build("gmail", "v1", credentials=creds)
 
-    message = MIMEText(body, "plain", "utf-8")
-    message["to"] = to_email
-    message["subject"] = subject
-
-    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
-
-    service.users().messages().send(
-        userId="me",
-        body={"raw": raw}
-    ).execute()
-
-    return True
+@receiver(post_save, sender=SeguimientoSolicitud, dispatch_uid='snouty.evidencia.smtp')
+def notificar_evidencia_creada(sender, instance, created, raw, using, **kwargs):
+    if created and not raw:
+        pk = instance.pk
+        transaction.on_commit(lambda: _notificar_evidencia(pk, using), using=using)

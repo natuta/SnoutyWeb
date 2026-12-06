@@ -1,732 +1,229 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, DestroyRef, OnInit, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HttpClient, HttpParams } from '@angular/common/http';
-import {
-  FormBuilder,
-  FormGroup,
-  ReactiveFormsModule,
-  Validators,
-} from '@angular/forms';
-
-import { forkJoin, of } from 'rxjs';
-import { catchError, finalize } from 'rxjs/operators';
-
-// PrimeNG
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Observable, forkJoin, of, switchMap, map, finalize, defer } from 'rxjs';
 import { TableModule } from 'primeng/table';
 import { ButtonModule } from 'primeng/button';
 import { DialogModule } from 'primeng/dialog';
 import { InputTextModule } from 'primeng/inputtext';
 import { ToastModule } from 'primeng/toast';
 import { MessageService } from 'primeng/api';
+import type { SolicitudAdopcion, SeguimientoConfig, SeguimientoSolicitud, SeguimientoModo, SeguimientoFrecuencia } from '../../../models/snouty.models';
+import { AuthService } from '../../auth/services/auth.service';
+import { environment } from '../../../../environments/environment';
 
-import { AuthService, AuthUser } from '../../auth/services/auth.service';
-
-type UserRole = 'ADMIN' | 'TUTOR' | 'ADOPTANTE' | '';
-
-export type SolicitudAdopcionLite = {
-  id: number;
-  mascota?: number | null;
-  perfil_adoptante?: number | null;
-  estado?: string | null;
-  motivacion?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  mascota_nombre?: string | null;
-  tutor_email?: string | null;
-  adoptante_email?: string | null;
+// Proyecciones del contrato HTTP, no modelos de dominio duplicados.
+type SolicitudApi = SolicitudAdopcion & { mascota_nombre: string; tutor_email: string; adoptante_email: string };
+type ConfigApi = Omit<SeguimientoConfig, 'perfil_tutor'> & {
+  mascota_nombre: string; tutor_email: string; adoptante_email: string;
+  estado_solicitud: SolicitudAdopcion['estado']; fecha_fin: string | null;
+  estado_seguimiento: 'CONFIGURADO' | 'EN_CURSO' | 'SUSPENDIDO' | 'FINALIZADO';
 };
-
-export type SeguimientoConfig = {
-  id: number;
-  solicitud: number;
-  activo: boolean;
-  modo: 'MANUAL' | 'AUTO';
-  frecuencia?: string | null;
-
-  inicio?: string | null;
-  proximo_envio?: string | null;
-
-  creado_en?: string | null;
-  actualizado_en?: string | null;
-
-  mascota_nombre?: string | null;
-  adoptante_email?: string | null;
-  tutor_email?: string | null;
-  estado_solicitud?: string | null;
-};
-
-export type SeguimientoEvidencia = {
-  id: number;
-  solicitud: number;
-  fecha: string;
-  obs?: string | null;
-  imagen?: string | null;
-  imagen_url?: string | null;
-  s3_url?: string | null;
-};
-
-// ✅ helper: leer rol del JWT si no hay user
-function parseJwt(token: string): any | null {
-  try {
-    const payload = token.split('.')[1];
-    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
-    return JSON.parse(atob(base64));
-  } catch {
-    return null;
-  }
-}
+type EvidenciaApi = Omit<SeguimientoSolicitud, 's3_url'> & { imagen_url: string | null; s3_url: string | null };
+type AccionCorreo = { correo_enviado: boolean; config?: ConfigApi };
+type Pagina<T> = { results: T[]; next: string | null };
 
 @Component({
-  selector: 'app-snouty-seguimiento',
-  standalone: true,
-  imports: [
-    CommonModule,
-    ReactiveFormsModule,
-    TableModule,
-    ButtonModule,
-    DialogModule,
-    InputTextModule,
-    ToastModule,
-  ],
-  templateUrl: './seguimiento.html',
-  providers: [MessageService],
+  selector: 'app-snouty-seguimiento', standalone: true,
+  imports: [CommonModule, ReactiveFormsModule, TableModule, ButtonModule, DialogModule, InputTextModule, ToastModule],
+  templateUrl: './seguimiento.html', providers: [MessageService]
 })
 export class SeguimientoPage implements OnInit {
-  user: AuthUser | null = null;
-  role: UserRole = '';
+  private readonly http = inject(HttpClient);
+  private readonly auth = inject(AuthService);
+  private readonly fb = inject(FormBuilder);
+  private readonly msg = inject(MessageService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly api = environment.apiUrl.replace(/\/+$/, '');
+  private readonly configUrl = `${this.api}/seguimiento-config/`;
+  private readonly evidenciaUrl = `${this.api}/seguimientos/evidencias/`;
 
-  // ✅ loading global real (contador)
-  private loadingCount = 0;
+  solicitudes: SolicitudApi[] = [];
+  configs: ConfigApi[] = [];
+  evidencias: EvidenciaApi[] = [];
   loading = false;
-
-  // ✅ si NO usas proxy, deja absoluto
-private API = 'https://snoutyweb.onrender.com/api';
-
-  get isAdmin() { return this.role === 'ADMIN'; }
-  get isTutor() { return this.role === 'TUTOR'; }
-  get isAdoptante() { return this.role === 'ADOPTANTE'; }
-
-  // =========================
-  // ADMIN (lectura)
-  // =========================
-  adminSolicitudesAprobadas: SolicitudAdopcionLite[] = [];
-  adminConfigs: SeguimientoConfig[] = [];
-  adminEvidencias: SeguimientoEvidencia[] = [];
-
-  // =========================
-  // TUTOR
-  // =========================
-  tutorSolicitudesAprobadas: SolicitudAdopcionLite[] = [];
-  tutorConfigs: SeguimientoConfig[] = [];
-
+  loaded = false;
+  loadError = '';
   dialogTutorVisible = false;
-  selectedTutorSolicitud: SolicitudAdopcionLite | null = null;
-  selectedTutorConfig: SeguimientoConfig | null = null;
-
-  tutorEvidenciasSolicitud: SeguimientoEvidencia[] = [];
-  formConfig: FormGroup;
-
-  // =========================
-  // ADOPTANTE
-  // =========================
-  adoptanteConfigsIniciadas: SeguimientoConfig[] = [];
-  adoptanteSolicitudesAprobadasConSeguimiento: SolicitudAdopcionLite[] = [];
-
-  evidencias: SeguimientoEvidencia[] = [];
-
   dialogEvidenciaVisible = false;
-  selectedAdoptanteSolicitud: SolicitudAdopcionLite | null = null;
-  evidenciasDeSolicitud: SeguimientoEvidencia[] = [];
-
-  uploadForm: FormGroup;
+  selectedSolicitud: SolicitudApi | null = null;
+  selectedConfig: ConfigApi | null = null;
   selectedFile: File | null = null;
+  readonly formConfig = this.fb.group({
+    modo: this.fb.nonNullable.control<SeguimientoModo>('MANUAL', Validators.required),
+    frecuencia: this.fb.control<SeguimientoFrecuencia | null>(null),
+    activo: this.fb.nonNullable.control(true)
+  });
+  readonly uploadForm = this.fb.nonNullable.group({ obs: ['', Validators.maxLength(2000)] });
+  get isAdmin(): boolean { return this.auth.hasRole(['ADMIN']); }
+  get isTutor(): boolean { return this.auth.hasRole(['TUTOR']); }
+  get isAdoptante(): boolean { return this.auth.hasRole(['ADOPTANTE']); }
+  get canRead(): boolean { return this.isAdmin || this.isTutor || this.isAdoptante; }
+  get adoptanteConfigs(): ConfigApi[] { return this.configs.filter(c => !!c.inicio && c.estado_solicitud === 'APROBADA'); }
+  get evidenciasSeleccionadas(): EvidenciaApi[] { return this.evidencias.filter(e => e.seguimiento === this.selectedConfig?.id); }
+  get puedeConfigurar(): boolean { return this.isTutor && !!this.selectedSolicitud && (!this.selectedConfig || this.selectedConfig.estado_seguimiento !== 'FINALIZADO'); }
+  get puedeEnviar(): boolean { return this.isAdoptante && this.vigente(this.selectedConfig); }
+  get puedeRecordar(): boolean { return this.isTutor && this.vigente(this.selectedConfig) && this.selectedConfig?.modo === 'MANUAL'; }
+  ngOnInit(): void { this.refresh(); }
 
-  constructor(
-    private http: HttpClient,
-    private fb: FormBuilder,
-    private auth: AuthService,
-    private msg: MessageService,
-  ) {
-    // Tutor config (solicitud bloqueado)
-    this.formConfig = this.fb.group({
-      solicitud: [{ value: null, disabled: true }, Validators.required],
-      activo: [true, Validators.required],
-      modo: ['MANUAL', Validators.required],
-      frecuencia: [null],
-    });
-
-    // Adoptante evidencia
-    this.uploadForm = this.fb.group({
-      solicitud_id: [{ value: null, disabled: true }, Validators.required],
-      fecha: [''],
-      obs: [''],
-    });
+  private vigente(c: ConfigApi | null): boolean {
+    return !!c && c.activo && !!c.inicio && c.estado_solicitud === 'APROBADA' && c.estado_seguimiento === 'EN_CURSO' && !!c.fecha_fin && c.fecha_fin > new Intl.DateTimeFormat('sv-SE', {timeZone:'America/La_Paz', year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
   }
-
-  // =========================
-  // Loading helpers
-  // =========================
-  private startLoading() {
-    this.loadingCount += 1;
-    this.loading = this.loadingCount > 0;
-  }
-
-  private stopLoading() {
-    this.loadingCount = Math.max(0, this.loadingCount - 1);
-    this.loading = this.loadingCount > 0;
-  }
-
-  // ====================== Toast helpers ======================
-  private ok(detail: string) {
-    this.msg.add({ severity: 'success', summary: 'OK', detail });
-  }
-  private err(detail: string) {
-    this.msg.add({ severity: 'error', summary: 'Error', detail });
-  }
-
-  // ====================== UI Rules ======================
-  get modoForm(): 'MANUAL' | 'AUTO' {
-    const v = (this.formConfig.get('modo')?.value ?? 'MANUAL') as any;
-    return (String(v).toUpperCase() === 'AUTO') ? 'AUTO' : 'MANUAL';
-  }
-
-  get configGuardada(): boolean {
-    return !!this.selectedTutorConfig?.id;
-  }
-
-  // ✅ SOLO habilitar si: existe config + modo manual + iniciado + activo
-  canSolicitarEvidenciaManual(): boolean {
-    if (!this.selectedTutorConfig) return false;
-    if ((this.selectedTutorConfig.modo || '').toUpperCase() !== 'MANUAL') return false;
-    if (!this.selectedTutorConfig.activo) return false;
-    if (!this.selectedTutorConfig.inicio) return false;
-    return true;
-  }
-
-  // ==========================================================
-  // INIT
-  // ==========================================================
-  ngOnInit(): void {
-    // 1) intenta user desde storage
-    this.user = this.auth.getCurrentUser();
-    this.role = (this.user?.rol ?? '') as UserRole;
-
-    // 2) fallback: rol desde JWT si user no está cargado
-    if (!this.role) {
-      const token = this.auth.getAccessToken();
-      if (token) {
-        const decoded = parseJwt(token);
-        const r = (decoded?.rol ?? decoded?.role ?? decoded?.user_role ?? '')
-          .toString().trim().toUpperCase();
-        if (r === 'ADMIN' || r === 'TUTOR' || r === 'ADOPTANTE') {
-          this.role = r as UserRole;
-        }
-      }
-    }
-
-    console.log('[SeguimientoPage] init role=', this.role);
-
-    // 3) Cargar data según rol (ADMIN también)
-    if (this.isAdmin) {
-      this.loadAdminInicial();
-      return;
-    }
-
-    if (this.isTutor) {
-      this.loadTutorInicial();
-      return;
-    }
-
-    if (this.isAdoptante) {
-      this.loadAdoptanteInicial();
-      return;
-    }
-
-    // si no hay rol, no debería pasar porque el guard te frena
-    this.err('No se pudo identificar tu rol.');
-  }
-
-  // ==========================================================
-  // ============================ ADMIN =======================
-  // ==========================================================
-  private loadAdminInicial(): void {
-    this.startLoading();
-    forkJoin({
-      solicitudesAprobadas: this.http.get<SolicitudAdopcionLite[]>(`${this.API}/tutor/seguimientos/solicitudes/`).pipe(
-        catchError((e) => {
-          console.error('[Admin] solicitudes aprobadas error:', e);
-          // no es fatal
-          return of([]);
-        })
-      ),
-      configs: this.http.get<SeguimientoConfig[]>(`${this.API}/seguimiento-config/`).pipe(
-        catchError((e) => {
-          console.error('[Admin] configs error:', e);
-          return of([]);
-        })
-      ),
-      evidencias: this.http.get<SeguimientoEvidencia[]>(`${this.API}/seguimientos/evidencias/`).pipe(
-        catchError((e) => {
-          console.error('[Admin] evidencias error:', e);
-          return of([]);
-        })
-      ),
-    })
-    .pipe(finalize(() => this.stopLoading()))
-    .subscribe(({ solicitudesAprobadas, configs, evidencias }) => {
-      this.adminSolicitudesAprobadas = solicitudesAprobadas ?? [];
-      this.adminConfigs = (configs ?? []).map(c => ({ ...c, activo: !!c.activo }));
-      this.adminEvidencias = evidencias ?? [];
+  private getAll<T>(url: string): Observable<T[]> {
+    return defer(() => {
+      const base = new URL(url);
+      const seen = new Set<string>();
+      const read = (next: string): Observable<T[]> => {
+        const parsed = new URL(next, base);
+        if (parsed.origin !== base.origin || parsed.pathname !== base.pathname || parsed.username || parsed.password || seen.has(parsed.href) || seen.size >= 1000) throw new Error('Paginación inválida');
+        seen.add(parsed.href);
+        return this.http.get<T[] | Pagina<T>>(parsed.href).pipe(switchMap(r => {
+          if (Array.isArray(r)) return of(r);
+          if (!r || !Array.isArray(r.results) || (r.next !== null && typeof r.next !== 'string')) throw new Error('Respuesta inválida');
+          return r.next ? read(r.next).pipe(map(rows => [...r.results, ...rows])) : of(r.results);
+        }));
+      };
+      return read(url);
     });
   }
-
-  // ==========================================================
-  // ============================ TUTOR =======================
-  // ==========================================================
-  private loadTutorInicial(): void {
-    this.startLoading();
-    forkJoin({
-      solicitudes: this.http.get<SolicitudAdopcionLite[]>(`${this.API}/tutor/seguimientos/solicitudes/`).pipe(
-        catchError((e) => {
-          console.error('[Tutor] solicitudes APROBADAS error:', e);
-          this.err('No se pudieron cargar solicitudes APROBADAS del tutor.');
-          return of([]);
-        })
-      ),
-      configs: this.http.get<SeguimientoConfig[]>(`${this.API}/seguimiento-config/`).pipe(
-        catchError((e) => {
-          console.error('[Tutor] configs error:', e);
-          this.err('No se pudieron cargar configuraciones del tutor.');
-          return of([]);
-        })
-      ),
-    })
-    .pipe(finalize(() => this.stopLoading()))
-    .subscribe(({ solicitudes, configs }) => {
-      this.tutorSolicitudesAprobadas = solicitudes ?? [];
-      this.tutorConfigs = (configs ?? []).map(c => ({ ...c, activo: !!c.activo }));
-
-      const sid = this.selectedTutorSolicitud?.id ?? null;
-      if (sid) {
-        this.selectedTutorConfig = this.tutorConfigs.find(c => c.solicitud === sid) ?? this.selectedTutorConfig;
+  refresh(): void {
+    if (!this.canRead || this.loading) return;
+    this.loaded = false;
+    this.loadError = '';
+    this.solicitudes = []; this.configs = []; this.evidencias = [];
+    this.run(forkJoin({
+      solicitudes: this.isAdoptante ? of([] as SolicitudApi[]) : this.getAll<SolicitudApi>(`${this.api}/tutor/seguimientos/solicitudes/`),
+      configs: this.getAll<ConfigApi>(this.isAdoptante ? `${this.api}/adoptante/seguimientos/configs/` : this.configUrl),
+      evidencias: this.getAll<EvidenciaApi>(this.evidenciaUrl)
+    }), data => {
+      this.solicitudes = data.solicitudes.filter(s => s.estado === 'APROBADA');
+      this.configs = data.configs;
+      this.evidencias = data.evidencias;
+      if (this.selectedConfig) this.selectedConfig = this.configs.find(c => c.id === this.selectedConfig?.id) ?? null;
+      this.loaded = true;
+    }, true);
+  }
+  private run<T>(request: Observable<T>, success: (value: T) => void, initial = false): void {
+    if (this.loading || !this.canRead) return;
+    this.loading = true;
+    request.pipe(takeUntilDestroyed(this.destroyRef), finalize(() => this.loading = false)).subscribe({
+      next: value => { if (this.canRead) success(value); },
+      error: (error: unknown) => {
+        const message = this.errorText(error);
+        if (initial) this.loadError = message;
+        this.toast('error', message);
       }
     });
   }
-
-  private loadTutorConfigs(): void {
-    this.startLoading();
-    this.http.get<SeguimientoConfig[]>(`${this.API}/seguimiento-config/`)
-      .pipe(
-        finalize(() => this.stopLoading()),
-        catchError((e) => {
-          console.error('[Tutor] configs error:', e);
-          this.err('No se pudieron cargar configuraciones del tutor.');
-          return of([]);
-        })
-      )
-      .subscribe((data) => {
-        this.tutorConfigs = (data ?? []).map(c => ({ ...c, activo: !!c.activo }));
-        const sid = this.selectedTutorSolicitud?.id ?? null;
-        if (sid) {
-          this.selectedTutorConfig = this.tutorConfigs.find(c => c.solicitud === sid) ?? this.selectedTutorConfig;
-        }
-      });
-  }
-
-  openTutorDialogConfig(s: SolicitudAdopcionLite): void {
-    this.selectedTutorSolicitud = s;
-
-    this.selectedTutorConfig = this.tutorConfigs.find(c => c.solicitud === s.id) ?? null;
-
-    this.formConfig.reset({
-      solicitud: s.id,
-      activo: !!(this.selectedTutorConfig?.activo ?? true),
-      modo: this.selectedTutorConfig?.modo ?? 'MANUAL',
-      frecuencia: this.selectedTutorConfig?.frecuencia ?? null,
-    });
-    this.formConfig.get('solicitud')?.disable();
-
-    this.tutorEvidenciasSolicitud = [];
-    if (this.selectedTutorConfig?.inicio) {
-      this.loadTutorEvidenciasBySolicitud(s.id);
+  private errorText(error: unknown): string {
+    if (error instanceof HttpErrorResponse) {
+      switch (error.status) {
+        case 0: return 'No se pudo conectar con el servidor.';
+        case 400: return 'La operación no cumple las reglas del seguimiento. Revisa el estado o si ya se envió un recordatorio hoy.';
+        case 401: return 'La sesión expiró. Inicia sesión nuevamente.';
+        case 403: return 'No tienes autorización para esta operación.';
+        case 404: return 'El recurso no está disponible.';
+        case 413: return 'El archivo supera el tamaño permitido.';
+        case 429: return 'Demasiadas solicitudes. Intenta más tarde.';
+        case 502: return 'El servidor de correo no confirmó el envío.';
+      }
     }
-
+    return 'No se pudo completar la operación.';
+  }
+  private toast(severity: 'success' | 'error' | 'warn', detail: string): void {
+    this.msg.add({ severity, summary: severity === 'success' ? 'Seguimiento' : 'Atención', detail });
+  }
+  private updateConfig(c: ConfigApi): void {
+    this.configs = [...this.configs.filter(row => row.id !== c.id), c];
+    this.selectedConfig = c;
+    this.formConfig.reset({ modo: c.modo, frecuencia: c.frecuencia, activo: c.activo });
+  }
+  openTutor(s: SolicitudApi): void {
+    if (!this.isTutor || this.loading || !this.loaded) return;
+    const row = this.solicitudes.find(x => x.id === s.id);
+    if (!row) return;
+    this.selectedSolicitud = row;
+    this.selectedConfig = this.configs.find(c => c.solicitud === row.id) ?? null;
+    this.formConfig.reset({ modo: this.selectedConfig?.modo ?? 'MANUAL', frecuencia: this.selectedConfig?.frecuencia ?? null, activo: this.selectedConfig?.activo ?? true });
     this.dialogTutorVisible = true;
   }
-
-  closeTutorDialog(): void {
-    this.dialogTutorVisible = false;
-    this.selectedTutorSolicitud = null;
-    this.selectedTutorConfig = null;
-    this.tutorEvidenciasSolicitud = [];
-    this.formConfig.reset({ solicitud: null, activo: true, modo: 'MANUAL', frecuencia: null });
-    this.formConfig.get('solicitud')?.disable();
+  closeTutor(): void {
+    if (this.loading) return;
+    this.dialogTutorVisible = false; this.selectedSolicitud = null; this.selectedConfig = null;
   }
-
   guardarTutorConfig(): void {
-    if (this.formConfig.invalid) {
-      this.err('Completa los campos obligatorios.');
-      return;
+    if (!this.puedeConfigurar || !this.dialogTutorVisible || this.loading || !this.loaded) return;
+    const sid = this.selectedSolicitud?.id;
+    if (!this.solicitudes.some(s => s.id === sid)) return;
+    const { modo, frecuencia, activo } = this.formConfig.getRawValue();
+    if (this.formConfig.invalid || !['MANUAL','AUTO'].includes(modo) || (modo === 'AUTO' && (frecuencia === null || ![15,30,90].includes(frecuencia)))) {
+      this.toast('warn', 'Selecciona una frecuencia válida para el modo automático.'); return;
     }
-
-    if (this.selectedTutorConfig) {
-      this.err('Esta solicitud ya tiene configuración. No se puede modificar.');
-      return;
-    }
-
-    const payload: any = this.formConfig.getRawValue();
-    payload.activo = !!payload.activo;
-
-    if ((payload.modo || '').toUpperCase() === 'MANUAL') {
-      payload.frecuencia = null;
-    }
-
-    this.startLoading();
-    this.http.post<SeguimientoConfig>(`${this.API}/seguimiento-config/`, payload)
-      .pipe(finalize(() => this.stopLoading()))
-      .subscribe({
-        next: (created) => {
-          this.ok('Configuración creada.');
-          this.selectedTutorConfig = { ...created, activo: !!created.activo };
-          this.loadTutorConfigs();
-        },
-        error: (e) => {
-          console.error('[Tutor] crear config error:', e);
-          const msg =
-            e?.error?.detail ||
-            e?.error?.solicitud?.[0] ||
-            e?.error?.frecuencia?.[0] ||
-            'No se pudo crear la configuración.';
-          this.err(msg);
-        },
-      });
+    const payload = { modo, frecuencia: modo === 'AUTO' ? frecuencia : null, activo };
+    const cfg = this.selectedConfig;
+    const request = cfg ? this.http.patch<ConfigApi>(`${this.configUrl}${cfg.id}/`, payload) : this.http.post<ConfigApi>(this.configUrl, { solicitud: sid, ...payload });
+    this.run(request, c => { this.updateConfig(c); this.toast('success', 'Configuración guardada.'); });
   }
-
   iniciarSeguimientoTutor(): void {
-    if (!this.selectedTutorConfig) {
-      this.err('Primero guarda la configuración.');
-      return;
-    }
-    if (this.selectedTutorConfig.inicio) {
-      this.err('El seguimiento ya fue iniciado.');
-      return;
-    }
-
-    this.startLoading();
-    this.http.post<any>(`${this.API}/seguimiento-config/${this.selectedTutorConfig.id}/iniciar/`, {})
-      .pipe(finalize(() => this.stopLoading()))
-      .subscribe({
-        next: (resp) => {
-          const newCfg: SeguimientoConfig | null = resp?.config ?? null;
-          if (newCfg) this.selectedTutorConfig = { ...newCfg, activo: !!newCfg.activo };
-
-          this.ok('Seguimiento iniciado. Se envió correo al adoptante.');
-          this.loadTutorConfigs();
-
-          if (this.selectedTutorSolicitud?.id) {
-            this.loadTutorEvidenciasBySolicitud(this.selectedTutorSolicitud.id);
-          }
-        },
-        error: (e) => {
-          console.error('[Tutor] iniciar error:', e);
-          this.err(e?.error?.detail || 'No se pudo iniciar el seguimiento.');
-        },
-      });
+    const cfg = this.selectedConfig;
+    if (!this.isTutor || !this.dialogTutorVisible || !cfg || cfg.inicio || !this.loaded || this.loading) return;
+    this.run(this.http.post<AccionCorreo>(`${this.configUrl}${cfg.id}/iniciar/`, {}), r => {
+      if (r.config) this.updateConfig(r.config);
+      else { this.dialogTutorVisible = false; this.selectedConfig = null; this.selectedSolicitud = null; this.loaded = false; this.loadError = 'Actualiza la lista para confirmar el estado.'; }
+      this.toast(r.correo_enviado ? 'success' : 'warn', r.correo_enviado ? 'Seguimiento iniciado. SMTP confirmó el envío.' : 'Seguimiento iniciado, pero el correo no fue confirmado.');
+    });
   }
-
   solicitarEvidenciaTutor(): void {
-    if (!this.selectedTutorConfig) {
-      this.err('Primero guarda la configuración.');
-      return;
-    }
-    if ((this.selectedTutorConfig.modo || '').toUpperCase() !== 'MANUAL') {
-      this.err('Solo puedes solicitar evidencia si el modo es MANUAL.');
-      return;
-    }
-    if (!this.selectedTutorConfig.activo) {
-      this.err('El seguimiento está inactivo.');
-      return;
-    }
-    if (!this.selectedTutorConfig.inicio) {
-      this.err('Debes iniciar el seguimiento primero.');
-      return;
-    }
-
-    this.startLoading();
-    this.http.post<any>(`${this.API}/seguimiento-config/${this.selectedTutorConfig.id}/recordatorio-manual/`, {})
-      .pipe(finalize(() => this.stopLoading()))
-      .subscribe({
-        next: () => this.ok('Recordatorio manual enviado al adoptante.'),
-        error: (e) => {
-          console.error('[Tutor] recordatorio manual error:', e);
-          this.err(e?.error?.detail || 'No se pudo enviar el recordatorio.');
-        },
-      });
+    const cfg = this.selectedConfig;
+    if (!cfg || !this.puedeRecordar || !this.dialogTutorVisible || !this.loaded || this.loading) return;
+    this.run(this.http.post<AccionCorreo>(`${this.configUrl}${cfg.id}/recordatorio-manual/`, {}), r => this.toast(r.correo_enviado ? 'success' : 'warn', r.correo_enviado ? 'Recordatorio aceptado por SMTP.' : 'No se confirmó el envío del correo.'));
   }
-
-  
-private loadTutorEvidenciasBySolicitud(solicitudId: number): void {
-  this.startLoading();
-
-  // Endpoint correcto de Django
-  const url = `${this.API}/seguimientos/evidencias/`;
-
-  const params = new HttpParams().set(
-    'solicitud',
-    String(solicitudId)
-  );
-
-  this.http
-    .get<SeguimientoEvidencia[]>(url, { params })
-    .pipe(
-      catchError((error) => {
-        console.error(
-          '[Tutor] Error cargando evidencias:',
-          error
-        );
-
-        return of([]);
-      }),
-      finalize(() => this.stopLoading())
-    )
-    .subscribe((data) => {
-      // Filtrar también en Angular porque el get_queryset()
-      // actual de Django no aplica el parámetro solicitud.
-      this.tutorEvidenciasSolicitud = (data ?? []).filter(
-        (e) => Number(e.solicitud) === solicitudId
-      );
-    });
-}
-
-
-  // ==========================================================
-  // ========================== ADOPTANTE ======================
-  // ==========================================================
-  private loadAdoptanteInicial(): void {
-    this.startLoading();
-    forkJoin({
-      configs: this.http.get<SeguimientoConfig[]>(`${this.API}/adoptante/seguimientos/configs/`).pipe(
-        catchError((e) => {
-          console.error('[Adoptante] configs iniciadas error:', e);
-          this.err('No se pudieron cargar tus seguimientos iniciados.');
-          return of([]);
-        })
-      ),
-      evidencias: this.http.get<SeguimientoEvidencia[]>(`${this.API}/seguimientos/evidencias/`).pipe(
-        catchError((e) => {
-          console.error('[Adoptante] evidencias error:', e);
-          this.err('No se pudieron cargar tus evidencias.');
-          return of([]);
-        })
-      ),
-    })
-    .pipe(finalize(() => this.stopLoading()))
-    .subscribe(({ configs, evidencias }) => {
-      this.adoptanteConfigsIniciadas = (configs ?? []).map(c => ({ ...c, activo: !!c.activo }));
-      this.evidencias = evidencias ?? [];
-
-      this.adoptanteSolicitudesAprobadasConSeguimiento = this.adoptanteConfigsIniciadas.map(cfg => ({
-        id: cfg.solicitud,
-        estado: cfg.estado_solicitud ?? 'APROBADA',
-        mascota_nombre: cfg.mascota_nombre ?? null,
-        tutor_email: cfg.tutor_email ?? null,
-        adoptante_email: cfg.adoptante_email ?? null,
-      }));
-
-      const seen = new Set<number>();
-      this.adoptanteSolicitudesAprobadasConSeguimiento =
-        this.adoptanteSolicitudesAprobadasConSeguimiento.filter(s => {
-          if (seen.has(s.id)) return false;
-          seen.add(s.id);
-          return true;
-        });
-
-      const sid = this.selectedAdoptanteSolicitud?.id ?? null;
-      if (sid) this.evidenciasDeSolicitud = this.evidencias.filter(ev => ev.solicitud === sid);
-    });
+  openAdoptante(c: ConfigApi): void {
+    if (!this.isAdoptante || this.loading || !this.loaded) return;
+    const cfg = this.adoptanteConfigs.find(x => x.id === c.id);
+    if (!cfg) return;
+    this.selectedConfig = cfg; this.selectedFile = null; this.uploadForm.reset(); this.dialogEvidenciaVisible = true;
   }
-
-  private loadEvidenciasAdoptante(): void {
-    this.startLoading();
-    this.http.get<SeguimientoEvidencia[]>(`${this.API}/seguimientos/evidencias/`)
-      .pipe(
-        finalize(() => this.stopLoading()),
-        catchError((e) => {
-          console.error('[Adoptante] evidencias error:', e);
-          this.err('No se pudieron cargar tus evidencias.');
-          return of([]);
-        })
-      )
-      .subscribe((data) => {
-        this.evidencias = data ?? [];
-        const sid = this.selectedAdoptanteSolicitud?.id ?? null;
-        if (sid) this.evidenciasDeSolicitud = this.evidencias.filter(ev => ev.solicitud === sid);
-      });
+  closeAdoptante(): void {
+    if (this.loading) return;
+    this.dialogEvidenciaVisible = false; this.selectedConfig = null; this.selectedFile = null; this.uploadForm.reset();
   }
-
-  openAdoptanteEvidenciasDialog(s: SolicitudAdopcionLite): void {
-    this.selectedAdoptanteSolicitud = s;
-
-    this.uploadForm.reset({
-      solicitud_id: s.id,
-      fecha: '',
-      obs: '',
-    });
-    this.uploadForm.get('solicitud_id')?.disable();
-
-    this.selectedFile = null;
-    this.evidenciasDeSolicitud = this.evidencias.filter(ev => ev.solicitud === s.id);
-    this.dialogEvidenciaVisible = true;
-  }
-
-  closeAdoptanteEvidenciasDialog(): void {
-    this.dialogEvidenciaVisible = false;
-    this.selectedAdoptanteSolicitud = null;
-    this.evidenciasDeSolicitud = [];
-    this.uploadForm.reset({ solicitud_id: null, fecha: '', obs: '' });
-    this.uploadForm.get('solicitud_id')?.disable();
-    this.selectedFile = null;
-  }
-
   onFileSelected(event: Event): void {
-    const input = event.target as HTMLInputElement;
-    const f = input.files?.[0] ?? null;
-    this.selectedFile = f;
-    input.value = '';
+    if (!this.puedeEnviar || this.loading || !this.dialogEvidenciaVisible) return;
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    const file = input.files?.[0]; input.value = ''; this.selectedFile = null;
+    if (!file) return;
+    if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size <= 0 || file.size > 5 * 1024 * 1024) {
+      this.toast('warn', 'Selecciona JPG, PNG o WebP de hasta 5 MB.'); return;
+    }
+    this.selectedFile = file;
   }
-
-  clearFile(): void {
-    this.selectedFile = null;
-  }
-
- 
-  // ==========================================================
-  // ADOPTANTE - ENVIAR EVIDENCIA
-  // ==========================================================
-
+  clearFile(): void { if (!this.loading) this.selectedFile = null; }
   enviarEvidenciaAdoptante(): void {
-
-    // 1. Obtener solicitud seleccionada
-    const sid = this.selectedAdoptanteSolicitud?.id ?? null;
-
-    if (!sid) {
-      this.err('No hay solicitud seleccionada.');
-      return;
-    }
-
-    // 2. Comprobar que exista un archivo
-    if (!this.selectedFile) {
-      this.err('Selecciona una imagen como evidencia.');
-      return;
-    }
-
-    // 3. Comprobar que sea una imagen
-    if (!this.selectedFile.type.startsWith('image/')) {
-      this.err('El archivo seleccionado debe ser una imagen.');
-      return;
-    }
-
-    // 4. Obtener datos del formulario
-    const valores = this.uploadForm.getRawValue();
-
-    // 5. Preparar FormData para Django
-    const formData = new FormData();
-
-    // Nombres correctos según SeguimientoSolicitudSerializer
-    formData.append('solicitud', String(sid));
-
-    formData.append(
-      'imagen',
-      this.selectedFile,
-      this.selectedFile.name
-    );
-
-    if (valores.fecha) {
-      formData.append('fecha', valores.fecha);
-    }
-
-    if (valores.obs) {
-      formData.append('obs', valores.obs.trim());
-    }
-
-    // 6. Enviar a la ruta de creación de evidencias
-    const url = `${this.API}/seguimientos/evidencias/`;
-
-    this.startLoading();
-
-    this.http.post<SeguimientoEvidencia>(
-      url,
-      formData
-    )
-    .pipe(
-      finalize(() => this.stopLoading())
-    )
-    .subscribe({
-
-      next: (evidenciaCreada) => {
-
-        console.log(
-          '[Adoptante] Evidencia registrada:',
-          evidenciaCreada
-        );
-
-        this.ok('Evidencia registrada correctamente.');
-
-        // Limpiar formulario
-        this.uploadForm.patchValue({
-          fecha: '',
-          obs: ''
-        });
-
-        this.selectedFile = null;
-
-        // Actualizar listado
-        this.loadEvidenciasAdoptante();
-      },
-
-      error: (error) => {
-
-        console.error(
-          '[Adoptante] Error subiendo evidencia:',
-          error
-        );
-
-        const detalle = error?.error;
-
-        let mensaje = 'No se pudo enviar la evidencia.';
-
-        if (detalle?.detail) {
-          mensaje = detalle.detail;
-
-        } else if (detalle?.imagen) {
-          mensaje = Array.isArray(detalle.imagen)
-            ? detalle.imagen.join(' ')
-            : String(detalle.imagen);
-
-        } else if (detalle?.solicitud) {
-          mensaje = Array.isArray(detalle.solicitud)
-            ? detalle.solicitud.join(' ')
-            : String(detalle.solicitud);
-
-        } else if (detalle?.fecha) {
-          mensaje = Array.isArray(detalle.fecha)
-            ? detalle.fecha.join(' ')
-            : String(detalle.fecha);
-
-        } else if (detalle?.non_field_errors) {
-          mensaje = Array.isArray(detalle.non_field_errors)
-            ? detalle.non_field_errors.join(' ')
-            : String(detalle.non_field_errors);
-        }
-
-        this.err(mensaje);
-      }
-
+    const cfg = this.selectedConfig;
+    if (!cfg || !this.puedeEnviar || !this.loaded || !this.dialogEvidenciaVisible || this.loading || !this.selectedFile || this.uploadForm.invalid) return;
+    const data = new FormData();
+    data.append('seguimiento', String(cfg.id));
+    data.append('imagen', this.selectedFile, this.selectedFile.name);
+    const obs = this.uploadForm.controls.obs.value.trim();
+    if (obs) data.append('obs', obs);
+    this.run(this.http.post<EvidenciaApi>(this.evidenciaUrl, data), e => {
+      this.evidencias = [e, ...this.evidencias.filter(row => row.id !== e.id)];
+      this.selectedFile = null; this.uploadForm.reset(); this.toast('success', 'Evidencia registrada.');
     });
   }
-
-
-  adoptanteCfgPorSolicitud(solicitudId: number): SeguimientoConfig | null {
-    return this.adoptanteConfigsIniciadas.find(c => c.solicitud === solicitudId) ?? null;
+  verEvidencia(e: EvidenciaApi): void {
+    if (!this.canRead || !this.loaded || this.loading || !this.evidencias.some(row => row.id === e.id)) return;
+    // Solicita una URL firmada nueva, sin reutilizar enlaces vencidos.
+    this.run(this.http.get<EvidenciaApi>(`${this.evidenciaUrl}${e.id}/`), row => {
+      try {
+        const url = new URL(row.imagen_url ?? '');
+        if (url.protocol !== 'https:' || url.username || url.password || !/^(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/i.test(url.hostname)) throw new Error();
+        const link = document.createElement('a'); link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.click();
+      } catch { this.toast('warn', 'La imagen no está disponible mediante una URL S3 autorizada.'); }
+    });
   }
 }

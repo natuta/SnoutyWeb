@@ -1,0 +1,27 @@
+name: Notificaciones Gmail SNOUTY
+on:
+  schedule:
+    - cron: '17 12 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: snouty-notificaciones
+  cancel-in-progress: false
+jobs:
+  enviar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Ejecutar notificaciones pendientes
+        env:
+          CRON_TOKEN: ${{ secrets.SNOUTY_CRON_TOKEN }}
+          API_URL: ${{ vars.SNOUTY_API_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CRON_TOKEN"
+          [[ "$API_URL" == https://* ]]
+          curl --fail --silent --show-error --max-time 300 --connect-timeout 20 \
+            --proto '=https' --request POST \
+            --header "Authorization: Bearer $CRON_TOKEN" \
+            "${API_URL%/}/api/interno/notificaciones/"

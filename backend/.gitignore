@@ -1,16 +1,42 @@
-venv/
-.venv/
-
-__pycache__/
-*.pyc
-*.pyo
-
-credentials.json
-gmail_token.json
+# Variables de entorno
 .env
+.env.*
+!.env.example
 
-tmp_adoptantes/
-tmp_facturas/
-tmp_fotos_mascotas/
-tmp_perfiles/
-tmp_seguimientos/
+# Certificados y claves privadas
+*.pem
+*.key
+
+# Credenciales de autenticación
+gmail_token.json
+token.json
+credentials.json
+client_secret*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Editores de código
+.vscode/
+.idea/
+
+# Django
+staticfiles/
+media/
+*.sqlite3
+*.log
+
+# Archivos temporales
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+!certs/ca.pem

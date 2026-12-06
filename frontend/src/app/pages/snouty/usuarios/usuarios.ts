@@ -1,60 +1,73 @@
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, DestroyRef, OnInit, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HttpClient } from '@angular/common/http';
-import {
-  AbstractControl,
-  FormBuilder,
-  FormControl,
-  FormGroup,
-  ReactiveFormsModule,
-  ValidationErrors,
-  Validators,
-} from '@angular/forms';
-
-import { forkJoin, of } from 'rxjs';
-import { catchError, finalize } from 'rxjs/operators';
-
-// PrimeNG
-import { Table, TableModule } from 'primeng/table';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { FormBuilder, ReactiveFormsModule } from '@angular/forms';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Observable, defer, finalize, map, of, switchMap } from 'rxjs';
+import { TableModule } from 'primeng/table';
 import { ButtonModule } from 'primeng/button';
 import { InputTextModule } from 'primeng/inputtext';
-import { CheckboxModule } from 'primeng/checkbox';
 import { DialogModule } from 'primeng/dialog';
-import { ToastModule } from 'primeng/toast';
 import { TagModule } from 'primeng/tag';
-import { SelectModule } from 'primeng/select';
-import { MessageService } from 'primeng/api';
-
-import {
-  Usuario,
-  PerfilTutor,
-  PerfilAdoptante,
-  UsuarioCompleto,
-} from '../snouty.models';
-
+import type { Usuario, PerfilAdoptante, PerfilTutor } from '../../../models/snouty.models';
 import { AuthService } from '../../auth/services/auth.service';
+import { environment } from '../../../../environments/environment';
 
-type RoleOption = { label: string; value: string };
+type UsuarioFila = Pick<Usuario, 'id' | 'email' | 'rol' | 'nombres' | 'apellidos' | 'telefono' | 'is_active' | 'date_joined'> &
+  Partial<Pick<PerfilAdoptante, 'ci' | 'tiene_patio' | 'ocupacion' | 'direccion' | 'fecha_nacimiento' | 'sexo'>> &
+  { nit?: PerfilTutor['nit'] | null; foto_perfil_s3?: string | null };
+type UsuarioApi = UsuarioFila & Partial<Record<'foto_ci_s3' | 'foto_recibo_luz_s3' | 'foto_domicilio_s3' | 'foto_croquis_s3', string | null>>;
+type Pagina<T> = { results: T[]; next: string | null };
+
+function fotoPerfilSegura(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+      /^(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/.test(url.hostname)
+      ? value : null;
+  } catch { return null; }
+}
+
+function adaptar(u: UsuarioApi): UsuarioFila {
+  const { id, email, rol, nombres, apellidos, telefono, is_active, date_joined,
+    nit, ci, tiene_patio, ocupacion, direccion, fecha_nacimiento, sexo } = u;
+  return { id, email, rol, nombres, apellidos, telefono, is_active, date_joined,
+    nit, ci, tiene_patio, ocupacion, direccion, fecha_nacimiento, sexo,
+    foto_perfil_s3: fotoPerfilSegura(u.foto_perfil_s3) };
+}
 
 @Component({
-  selector: 'app-snouty-usuarios',
-  standalone: true,
-  imports: [
-    CommonModule,
-    ReactiveFormsModule,
-    TableModule,
-    ButtonModule,
-    InputTextModule,
-    CheckboxModule,
-    DialogModule,
-    ToastModule,
-    TagModule,
-    SelectModule,
-  ],
-  providers: [MessageService],
+  selector: 'app-snouty-usuarios', standalone: true,
+  imports: [CommonModule, ReactiveFormsModule, TableModule, ButtonModule, InputTextModule, DialogModule, TagModule],
   templateUrl: './usuarios.html',
-  styles: [
-    `
+  styles: [`
+      .profile-avatar {
+        display: inline-grid;
+        place-items: center;
+        grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+        width: 48px;
+        height: 48px;
+        flex-shrink: 0;
+        overflow: hidden;
+        border-radius: 50%;
+        background: var(--surface-200, #e5e7eb);
+        color: var(--text-color-secondary, #6b7280);
+      }
+      .profile-avatar img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+        min-height: 0;
+        object-fit: cover;
+        object-position: center;
+      }
+      .profile-avatar i { font-size: 1.25rem; }
+      .profile-header { display: flex; flex-direction: column; align-items: center; gap: .5rem; margin-bottom: 1.25rem; }
+      .success-text { color: var(--green-600, #15803d); }
+      .profile-avatar.large { width: 120px; height: 120px; max-width: 100%; }
+      .profile-avatar.large i { font-size: 2.5rem; }
       .page-hero {
         position: relative;
         overflow: hidden;
@@ -161,9 +174,6 @@ type RoleOption = { label: string; value: string };
         margin-top: 0.1rem;
       }
 
-      .readonly {
-        opacity: 0.95;
-      }
 
       .actions {
         display: flex;
@@ -191,330 +201,193 @@ type RoleOption = { label: string; value: string };
         color: var(--text-color-secondary);
       }
 
-      .center-toast {
-        text-align: center;
-      }
     `,
-  ],
+  ]
 })
 export class SnoutyUsuariosPage implements OnInit {
-  // ✅ Referencia a la tabla para filtrar correctamente (PrimeNG 20)
-  @ViewChild('dt') table!: Table;
-
-  usuarios: UsuarioCompleto[] = [];
-
-  filterForm: FormGroup<{ global: FormControl<string> }>;
-
-  formUser: FormGroup;
-
+  private readonly http = inject(HttpClient);
+  private readonly fb = inject(FormBuilder);
+  private readonly auth = inject(AuthService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly url = `${environment.apiUrl.replace(/\/+$/, '')}/usuarios/`;
+  readonly filterForm = this.fb.nonNullable.group({ global: '' });
+  usuarios: UsuarioFila[] = [];
+  selectedUser: UsuarioFila | null = null;
+  pendingUser: UsuarioFila | null = null;
   dialogVisible = false;
   confirmVisible = false;
-
-  editingId: number | null = null;
-  selectedUser: UsuarioCompleto | null = null;
-
-  usuarioToDelete: UsuarioCompleto | null = null;
-
-  isAdmin = false;
-
   loading = false;
+  saving = false;
+  loaded = false;
   error = '';
+  notice = '';
+  viewing = false;
+  photoError = '';
+  private readonly photoRetries = new Set<number>();
+  private detailPhotoRetried = false;
+  get isAdmin(): boolean { return this.auth.hasRole(['ADMIN']); }
+  get busy(): boolean { return this.loading || this.saving || this.viewing; }
+  ngOnInit(): void { this.loadUsuarios(); }
 
-  submitted = false;
-
-  roleOptions: RoleOption[] = [
-    { label: 'ADMIN', value: 'ADMIN' },
-    { label: 'TUTOR', value: 'TUTOR' },
-    { label: 'ADOPTANTE', value: 'ADOPTANTE' },
-  ];
-
-private API = 'https://snoutyweb.onrender.com/api';
-private usuariosUrl = `${this.API}/usuarios/`;
-private tutoresUrl = `${this.API}/perfiles-tutor/`;
-private adoptantesUrl = `${this.API}/perfiles-adoptante/`;
-
-  constructor(
-    private http: HttpClient,
-    private fb: FormBuilder,
-    private authService: AuthService,
-    private msg: MessageService
-  ) {
-    this.filterForm = this.fb.group({
-      global: this.fb.nonNullable.control(''),
-    });
-
-    this.formUser = this.fb.group({
-      email: [
-        { value: '', disabled: true },
-        [Validators.required, Validators.email],
-      ],
-
-      rol: [
-        '',
-        [Validators.required, this.roleAllowedValidator(() => this.roleOptions)],
-      ],
-
-      nombres: [
-        { value: '', disabled: true },
-        [Validators.required, Validators.minLength(2)],
-      ],
-
-      apellidos: [
-        { value: '', disabled: true },
-        [Validators.required, Validators.minLength(2)],
-      ],
-
-      telefono: [
-        { value: '', disabled: true },
-        [Validators.pattern(/^[0-9+\-\s]{7,20}$/)],
-      ],
-
-      foto_perfil_s3: [{ value: '', disabled: true }],
-
-      is_active: [true, [Validators.required]],
-      is_staff: [false],
+  private getAll(): Observable<UsuarioApi[]> {
+    return defer(() => {
+      const base = new URL(this.url);
+      const seen = new Set<string>();
+      const read = (link: string): Observable<UsuarioApi[]> => {
+        const url = new URL(link, base);
+        if (url.origin !== base.origin || url.pathname !== base.pathname || url.username || url.password || seen.has(url.href) || seen.size >= 1000) {
+          throw new Error('Paginación inválida');
+        }
+        seen.add(url.href);
+        return this.http.get<UsuarioApi[] | Pagina<UsuarioApi>>(url.href).pipe(switchMap((data: UsuarioApi[] | Pagina<UsuarioApi>) => {
+          if (Array.isArray(data)) return of(data);
+          if (!data || !Array.isArray(data.results) || (data.next !== null && typeof data.next !== 'string')) throw new Error('Respuesta inválida');
+          return data.next ? read(data.next).pipe(map((rows: UsuarioApi[]) => [...data.results, ...rows])) : of(data.results);
+        }));
+      };
+      return read(this.url);
     });
   }
 
-  ngOnInit(): void {
-    this.isAdmin = this.authService.hasRole(['ADMIN']);
-    this.loadUsuariosCompletos();
+  loadUsuarios(): void {
+    if (!this.isAdmin || this.busy) return;
+    this.loading = true; this.loaded = false; this.error = ''; this.notice = ''; this.usuarios = [];
+    this.photoRetries.clear();
+    this.getAll().pipe(takeUntilDestroyed(this.destroyRef), finalize(() => this.loading = false)).subscribe({
+      next: (rows: UsuarioApi[]) => {
+        if (!this.isAdmin) return;
+        this.usuarios = rows.map(adaptar);
+        this.loaded = true;
+      },
+      error: (err: unknown) => { this.error = this.errorText(err); }
+    });
+  }
 
-    // ✅ Filtro global confiable para PrimeNG 20
-    this.filterForm.controls.global.valueChanges.subscribe((value) => {
-      const v = (value ?? '').toString();
-      if (this.table) {
-        this.table.filterGlobal(v, 'contains');
+  roleSeverity(rol: UsuarioFila['rol']): 'danger' | 'info' | 'success' | 'secondary' {
+    return rol === 'ADMIN' ? 'danger' : rol === 'TUTOR' ? 'info' : rol === 'ADOPTANTE' ? 'success' : 'secondary';
+  }
+  canChange(row: UsuarioFila): boolean {
+    return this.isAdmin && this.loaded && !this.busy && Number.isSafeInteger(row.id) && row.id > 0 &&
+      row.id !== this.auth.getCurrentUser()?.id && (row.rol === 'TUTOR' || row.rol === 'ADOPTANTE') &&
+      this.usuarios.some(u => u.id === row.id && u.rol === row.rol && u.is_active === row.is_active);
+  }
+  view(row: UsuarioFila): void {
+    if (!this.isAdmin || this.busy || !this.loaded) return;
+    const user = this.usuarios.find(u => u.id === row.id);
+    if (!user || !Number.isSafeInteger(user.id) || user.id <= 0) return;
+    // Obtener una URL nueva antes de mostrar la fotografía ampliada.
+    this.selectedUser = { ...user, foto_perfil_s3: null };
+    this.photoError = '';
+    this.detailPhotoRetried = false;
+    this.dialogVisible = true;
+    this.refreshPhoto();
+  }
+
+  private refreshPhoto(): void {
+    const selected = this.selectedUser;
+    if (!this.isAdmin || !this.dialogVisible || this.viewing || !selected) return;
+    const id = selected.id;
+    const session = this.auth.getCurrentUser()?.id;
+    this.viewing = true;
+    this.photoError = '';
+    this.http.get<UsuarioApi>(`${this.url}${id}/`).pipe(
+      takeUntilDestroyed(this.destroyRef), finalize(() => this.viewing = false)
+    ).subscribe({
+      next: (data: UsuarioApi) => {
+        if (!this.isAdmin || this.auth.getCurrentUser()?.id !== session ||
+            !this.dialogVisible || this.selectedUser !== selected) return;
+        if (data.id !== id) { this.photoError = 'Fotografía no disponible.'; return; }
+        const user = adaptar(data);
+        this.selectedUser = { ...user };
+        this.usuarios = this.usuarios.map(u => u.id === id ? user : u);
+        if (!user.foto_perfil_s3) this.photoError = 'Fotografía no disponible.';
+      },
+      error: () => {
+        if (this.dialogVisible && this.selectedUser === selected) {
+          this.photoError = 'No se pudo cargar la fotografía.';
+        }
       }
     });
   }
 
-  // ========= Helpers =========
-  get f() {
-    return this.formUser.controls;
-  }
-
-  showErr(ctrlName: string): boolean {
-    const c = this.formUser.get(ctrlName);
-    return !!c && c.invalid && (c.touched || c.dirty || this.submitted);
-  }
-
-  private toastSuccess(summary: string, detail?: string) {
-    this.msg.add({
-      severity: 'success',
-      summary,
-      detail,
-      life: 2600,
-      styleClass: 'center-toast',
-    });
-  }
-
-  private toastError(summary: string, detail?: string) {
-    this.msg.add({
-      severity: 'error',
-      summary,
-      detail,
-      life: 3600,
-      styleClass: 'center-toast',
-    });
-  }
-
-  private roleAllowedValidator(getOptions: () => RoleOption[]) {
-    return (control: AbstractControl): ValidationErrors | null => {
-      const v = String(control.value || '').trim().toUpperCase();
-      if (!v) return null;
-      const allowed = new Set(getOptions().map((x) => x.value));
-      return allowed.has(v) ? null : { roleNotAllowed: true };
-    };
-  }
-
-  roleSeverity(
-    rol: string | null | undefined
-  ): 'success' | 'info' | 'warning' | 'danger' | 'secondary' {
-    const r = String(rol || '').toUpperCase();
-    if (r === 'ADMIN') return 'danger';
-    if (r === 'TUTOR') return 'info';
-    if (r === 'ADOPTANTE') return 'success';
-    return 'secondary';
-  }
-
-  statusSeverity(active: boolean): 'success' | 'danger' {
-    return active ? 'success' : 'danger';
-  }
-
-  // ========= Data =========
-  loadUsuariosCompletos() {
-    this.error = '';
-    this.loading = true;
-
-    forkJoin({
-      usuarios: this.http
-        .get<Usuario[]>(this.usuariosUrl)
-        .pipe(catchError(() => of([] as Usuario[]))),
-
-      tutores: this.http
-        .get<PerfilTutor[]>(this.tutoresUrl)
-        .pipe(catchError(() => of([] as PerfilTutor[]))),
-
-      adoptantes: this.http
-        .get<PerfilAdoptante[]>(this.adoptantesUrl)
-        .pipe(catchError(() => of([] as PerfilAdoptante[]))),
-    })
-      .pipe(finalize(() => (this.loading = false)))
-      .subscribe({
-        next: ({ usuarios, tutores, adoptantes }) => {
-          const tutorByUser = new Map<number, PerfilTutor>();
-          tutores.forEach((t) => tutorByUser.set(t.user, t));
-
-          const adoptByUser = new Map<number, PerfilAdoptante>();
-          adoptantes.forEach((a) => adoptByUser.set(a.user, a));
-
-          this.usuarios = (usuarios || []).map((u) => ({
-            ...u,
-            perfilTutor: tutorByUser.get(u.id) ?? null,
-            perfilAdoptante: adoptByUser.get(u.id) ?? null,
-            perfilAdmin: null,
-          }));
-        },
-        error: (err) => {
-          console.error(err);
-          this.error = 'Error cargando usuarios/perfiles.';
-          this.toastError(
-            'No se pudo cargar',
-            'Ocurrió un error al traer usuarios y perfiles.'
-          );
-        },
-      });
-  }
-
-  // ========= UI Actions =========
-  edit(row: UsuarioCompleto) {
-    if (!this.isAdmin) {
-      this.toastError('Acceso denegado', 'Solo ADMIN puede editar usuarios.');
+  fotoNoDisponible(row: UsuarioFila, detalle = false): void {
+    if (!this.isAdmin || !row.foto_perfil_s3) return;
+    if (detalle) {
+      if (!this.dialogVisible || this.selectedUser !== row) return;
+      row.foto_perfil_s3 = null;
+      if (this.detailPhotoRetried) {
+        this.photoError = 'Fotografía no disponible.';
+        return;
+      }
+      this.detailPhotoRetried = true;
+      this.refreshPhoto();
       return;
     }
 
-    this.submitted = false;
-    this.error = '';
-    this.selectedUser = row;
-    this.editingId = row.id;
-
-    this.formUser.patchValue(
-      {
-        email: row.email ?? '',
-        rol: String(row.rol ?? '').toUpperCase(),
-        nombres: row.nombres ?? '',
-        apellidos: row.apellidos ?? '',
-        telefono: row.telefono ?? '',
-        foto_perfil_s3: row.foto_perfil_s3 ?? '',
-        is_active: !!row.is_active,
-        is_staff: !!row.is_staff,
+    // Un único reintento por usuario y por carga del listado.
+    if (!this.usuarios.includes(row) || !Number.isSafeInteger(row.id) || row.id <= 0) return;
+    row.foto_perfil_s3 = null;
+    if (this.photoRetries.has(row.id)) return;
+    this.photoRetries.add(row.id);
+    const session = this.auth.getCurrentUser()?.id;
+    this.http.get<UsuarioApi>(`${this.url}${row.id}/`).pipe(
+      takeUntilDestroyed(this.destroyRef)
+    ).subscribe({
+      next: (data: UsuarioApi) => {
+        if (!this.isAdmin || this.auth.getCurrentUser()?.id !== session ||
+            !this.usuarios.includes(row) || data.id !== row.id) return;
+        row.foto_perfil_s3 = fotoPerfilSegura(data.foto_perfil_s3);
       },
-      { emitEvent: false }
-    );
-
-    this.formUser.markAsPristine();
-    this.formUser.markAsUntouched();
-
-    this.dialogVisible = true;
+      error: () => { /* Se conserva el icono de perfil predeterminado. */ }
+    });
   }
 
-  closeDialog() {
+  closeDialog(): void {
     this.dialogVisible = false;
-    this.editingId = null;
     this.selectedUser = null;
-    this.submitted = false;
-    this.formUser.reset();
+    this.photoError = '';
+    this.detailPhotoRetried = false;
   }
-
-  save() {
-    if (!this.isAdmin) return;
-    if (!this.editingId) return;
-
-    this.submitted = true;
-    this.error = '';
-
-    if (this.formUser.invalid) {
-      this.formUser.markAllAsTouched();
-      this.toastError('Revisa el formulario', 'Hay campos inválidos o faltantes.');
-      return;
-    }
-
-    this.loading = true;
-
-    const payload = {
-      rol: String(this.formUser.get('rol')?.value || '')
-        .trim()
-        .toUpperCase(),
-      is_active: !!this.formUser.get('is_active')?.value,
-      is_staff: !!this.formUser.get('is_staff')?.value,
-    };
-
-    this.http
-      .patch(`${this.usuariosUrl}${this.editingId}/`, payload)
-      .pipe(finalize(() => (this.loading = false)))
-      .subscribe({
-        next: () => {
-          this.closeDialog();
-          this.loadUsuariosCompletos();
-          this.toastSuccess('Guardado con éxito', 'El usuario fue actualizado correctamente.');
+  openConfirm(row: UsuarioFila): void {
+    if (!this.canChange(row)) return;
+    this.pendingUser = row; this.confirmVisible = true; this.error = '';
+  }
+  cancelConfirm(): void {
+    if (this.saving) return;
+    this.confirmVisible = false; this.pendingUser = null;
+  }
+  confirmChange(): void {
+    const row = this.pendingUser;
+    if (!this.confirmVisible || !row || !this.canChange(row)) return;
+    const active = !row.is_active;
+    const session = this.auth.getCurrentUser()?.id;
+    this.saving = true; this.error = '';
+    this.http.patch<UsuarioApi>(`${this.url}${row.id}/`, { is_active: active })
+      .pipe(takeUntilDestroyed(this.destroyRef), finalize(() => this.saving = false)).subscribe({
+        next: updated => {
+          if (!this.isAdmin || this.auth.getCurrentUser()?.id !== session) return;
+          if (updated.id !== row.id || updated.is_active !== active) {
+            this.loaded = false; this.error = 'Actualiza el listado para confirmar el estado.';
+          } else {
+            this.usuarios = this.usuarios.map(u => u.id === row.id ? adaptar(updated) : u);
+            this.notice = active ? 'Usuario activado.' : 'Usuario desactivado.';
+          }
+          this.confirmVisible = false; this.pendingUser = null; this.closeDialog();
         },
-        error: (err) => {
-          console.error('Error actualizando usuario', err?.error || err);
-          const msg = err?.error?.detail || 'No se pudo actualizar el usuario.';
-          this.error = msg;
-          this.toastError('No se pudo guardar', msg);
-        },
+        error: (err: unknown) => { this.error = this.errorText(err);  }
       });
   }
-
-  openDeleteConfirm(row: UsuarioCompleto) {
-    if (!this.isAdmin) {
-      this.toastError('Acceso denegado', 'Solo ADMIN puede eliminar usuarios.');
-      return;
+  private errorText(err: unknown): string {
+    if (err instanceof HttpErrorResponse) {
+      switch (err.status) {
+        case 0: return 'No se pudo conectar con el servidor.';
+        case 400: return 'La operación no cumple las reglas del servidor.';
+        case 401: return 'Inicia sesión nuevamente.';
+        case 403: return 'No tienes permiso para esta operación.';
+        case 404: return 'El usuario no está disponible.';
+        case 429: return 'Demasiadas solicitudes. Intenta más tarde.';
+      }
     }
-    this.usuarioToDelete = row;
-    this.confirmVisible = true;
+    return 'No se pudo completar la operación.';
   }
-
-  cancelDelete() {
-    this.confirmVisible = false;
-    this.usuarioToDelete = null;
-  }
-
-  confirmDelete() {
-    if (!this.isAdmin) return;
-    if (!this.usuarioToDelete?.id) return;
-
-    this.error = '';
-    this.loading = true;
-
-    this.http
-      .delete(`${this.usuariosUrl}${this.usuarioToDelete.id}/`)
-      .pipe(finalize(() => (this.loading = false)))
-      .subscribe({
-        next: () => {
-          this.confirmVisible = false;
-          this.usuarioToDelete = null;
-          this.loadUsuariosCompletos();
-          this.toastSuccess('Eliminado', 'El usuario fue eliminado correctamente.');
-        },
-        error: (err) => {
-          console.error('Error eliminando usuario', err?.error || err);
-          const msg = err?.error?.detail || 'No se pudo eliminar el usuario.';
-          this.error = msg;
-          this.toastError('No se pudo eliminar', msg);
-        },
-      });
-  }
-  clearSearch(): void {
-  // Limpia el input
-  this.filterForm.controls.global.setValue('');
-
-  // Limpia el filtro de la tabla PrimeNG
-  if (this.table) {
-    this.table.clear();
-  }
-}
-
 }

@@ -1,166 +1,310 @@
-<p-toast position="top-center"></p-toast>
-
 <div class="snouty-bg">
-
   <div class="snouty-wrap">
 
     <div class="glass">
 
+      <!-- ENCABEZADO -->
+
       <div class="glass-header">
 
-        <h2 class="title">Gestión de Vacunas</h2>
+        <h2 class="title">
+          {{ isAdmin ? 'Gestión de Vacunas' : 'Historial de vacunación' }}
+        </h2>
 
         <p class="subtitle">
-
-          Consulta las vacunas registradas, sus fechas de aplicación y próximas dosis.
-
+          {{
+            isAdmin
+              ? 'Administra vacunas, esquemas, dosis e historial de vacunación.'
+              : 'Consulta las vacunas aplicadas a las mascotas autorizadas.'
+          }}
         </p>
 
-        <div class="toolbar">
+      </div>
 
-          <div class="searchbox">
+      <!-- ACCESO NO AUTORIZADO -->
 
-            <span class="p-input-icon-left" style="width: 100%">
+      <div *ngIf="!canRead" class="glass-body">
 
-              <i class="pi pi-search"></i>
+        <div class="error-box" role="alert">
 
-              <input
+          <i class="pi pi-lock mr-2" aria-hidden="true"></i>
 
-                pInputText
-
-                type="text"
-
-                placeholder="Buscar por tipo, producto, veterinaria..."
-
-                [(ngModel)]="globalFilter"
-
-                style="width: 100%"
-
-              />
-
-            </span>
-
-            <button
-
-              pButton
-
-              type="button"
-
-              icon="pi pi-filter-slash"
-
-              class="p-button-text"
-
-              (click)="clearSearch(dt)"
-
-              title="Limpiar"
-
-            ></button>
-
-          </div>
-
-          <button
-
-            pButton
-
-            type="button"
-
-            *ngIf="isAdmin"
-          label="Nueva vacuna"
-
-            icon="pi pi-plus"
-
-            class="snouty-btn-primary"
-
-            (click)="openNew()"
-
-          ></button>
+          No tienes autorización para acceder a este módulo.
 
         </div>
 
       </div>
 
-      <div class="glass-body">
+      <!-- CONTENIDO PRINCIPAL -->
 
-        <p-table
+      <div *ngIf="canRead" class="glass-body">
 
-          #dt
+        <!-- MÓDULOS EXCLUSIVOS DEL ADMINISTRADOR -->
 
-          class="snouty-table"
-
-          [value]="vacunas"
-
-          [paginator]="true"
-
-          [rows]="10"
-
-          [loading]="loading"
-
-          dataKey="id"
-
-          [globalFilterFields]="[
-
-            'tipo',
-
-            'producto',
-
-            'veterinaria',
-
-            'fecha_aplicacion',
-
-            'proxima_dosis'
-
-          ]"
-
-          [filters]="{ global: { value: globalFilter, matchMode: 'contains' } }"
-
-          [tableStyle]="{ 'min-width': '60rem' }"
-
+        <nav
+          *ngIf="isAdmin"
+          class="module-tabs"
+          aria-label="Módulos de vacunación"
         >
 
-          <ng-template pTemplate="header">
+          <button
+            *ngFor="let item of modulos"
+            type="button"
+            class="module-tab"
+            [class.active]="modulo === item.id"
+            [attr.aria-pressed]="modulo === item.id"
+            [disabled]="busy || dialogVisible"
+            (click)="changeModulo(item.id); dt.reset()"
+          >
 
-            <tr>
+            <i
+              [class]="item.icono + ' mr-2'"
+              aria-hidden="true"
+            ></i>
 
-              <th style="width: 5rem">ID</th>
+            {{ item.etiqueta }}
 
-              <th>Cartilla</th>
+          </button>
 
-              <th>Tipo</th>
+        </nav>
 
-              <th>Producto</th>
+        <!-- GUÍA DE VACUNACIÓN: SOLO ADMINISTRADOR -->
 
-              <th>Fecha aplicación</th>
+        <div *ngIf="isAdmin" class="step-guide">
 
-              <th>Próxima dosis</th>
+          <strong>
+            Paso {{ pasoActual + 1 }} de {{ modulos.length }}
+            · {{ config.titulo }}
+          </strong>
 
-              <th>Veterinaria</th>
+          <p>{{ instrucciones[modulo] }}</p>
 
-              <th style="width: 8rem; text-align: right">Acciones</th>
+          <div class="flex gap-2 flex-wrap mt-3">
 
-            </tr>
+            <button
+              *ngIf="pasoActual > 0"
+              pButton
+              type="button"
+              icon="pi pi-arrow-left"
+              label="Paso anterior"
+              [text]="true"
+              [disabled]="busy || dialogVisible"
+              (click)="changeModulo(modulos[pasoActual - 1].id); dt.reset()"
+            ></button>
 
-          </ng-template>
+            <button
+              *ngIf="pasoActual < modulos.length - 1"
+              pButton
+              type="button"
+              icon="pi pi-arrow-right"
+              label="Siguiente paso"
+              [text]="true"
+              [disabled]="busy || dialogVisible"
+              (click)="changeModulo(modulos[pasoActual + 1].id); dt.reset()"
+            ></button>
 
-          <ng-template pTemplate="body" let-row>
+          </div>
 
-            <tr>
+        </div>
 
-              <td>{{ row.id }}</td>
+        <!-- MENSAJE DE ÉXITO -->
 
-              <td>{{ cartillaLabel(row.cartilla_medica_id) }}</td>
+        <p
+          *ngIf="notice"
+          class="success-box"
+          role="status"
+        >
+          {{ notice }}
+        </p>
 
-              <td>{{ row.tipo }}</td>
+        <!-- BUSCADOR Y ACCIONES -->
 
-              <td>{{ row.producto || '-' }}</td>
+        <div class="toolbar">
 
-              <td>{{ row.fecha_aplicacion }}</td>
+          <div class="searchbox">
 
-              <td>{{ row.proxima_dosis || '-' }}</td>
+            <i
+              class="pi pi-search"
+              aria-hidden="true"
+            ></i>
 
-              <td>{{ row.veterinaria || '-' }}</td>
+            <input
+              #searchInput
+              pInputText
+              type="text"
+              [value]="search"
+              [placeholder]="
+                isAdmin
+                  ? 'Buscar registros...'
+                  : 'Buscar mascota o vacuna...'
+              "
+              aria-label="Buscar registros de vacunación"
+              (input)="filterRows(searchInput.value); dt.reset()"
+            />
 
-              <td style="text-align: right; white-space: nowrap">
-                  <!-- ADMIN y TUTOR: consultar sin modificar -->
+            <button
+              pButton
+              type="button"
+              icon="pi pi-filter-slash"
+              class="p-button-text"
+              title="Limpiar búsqueda"
+              aria-label="Limpiar búsqueda"
+              (click)="filterRows(''); dt.reset()"
+            ></button>
+
+          </div>
+
+          <div class="flex gap-2 flex-wrap">
+
+            <button
+              pButton
+              type="button"
+              icon="pi pi-refresh"
+              label="Actualizar"
+              class="p-button-outlined"
+              (click)="loadData()"
+              [loading]="loading"
+              [disabled]="busy || dialogVisible"
+            ></button>
+
+            <!-- REGISTRAR: SOLO ADMINISTRADOR -->
+
+            <button
+              *ngIf="isAdmin"
+              pButton
+              type="button"
+              icon="pi pi-plus"
+              [label]="accionNueva"
+              class="snouty-btn-primary"
+              (click)="openNew()"
+              [disabled]="busy || !loaded || dialogVisible"
+            ></button>
+
+          </div>
+
+        </div>
+
+        <!-- TÍTULO DEL LISTADO -->
+
+        <div
+          class="flex justify-content-between align-items-center mb-3"
+        >
+
+          <h3 class="m-0">
+            {{ config.titulo }}
+          </h3>
+
+          <small class="help">
+            {{ isAdmin ? 'Administración' : 'Solo consulta' }}
+          </small>
+
+        </div>
+
+        <!-- MENSAJE DE ERROR -->
+
+        <div
+          *ngIf="loadError"
+          class="error-box"
+          role="alert"
+        >
+
+          <i
+            class="pi pi-exclamation-circle mr-2"
+            aria-hidden="true"
+          ></i>
+
+          {{ loadError }}
+
+        </div>
+
+        <!-- ==================================== -->
+        <!-- TABLA DE REGISTROS                   -->
+        <!-- ==================================== -->
+
+        <div class="table-wrap">
+
+          <p-table
+            #dt
+            class="snouty-table"
+            [value]="filasFiltradas"
+            [paginator]="true"
+            [rows]="10"
+            [rowsPerPageOptions]="[10, 20, 50]"
+            [loading]="loading"
+            dataKey="id"
+            [tableStyle]="{ 'min-width': '45rem' }"
+          >
+
+            <!-- ENCABEZADO DE LA TABLA -->
+
+            <ng-template pTemplate="header">
+
+              <tr>
+
+                <th *ngIf="isAdmin" style="width: 5rem;">
+                  ID
+                </th>
+
+                <th *ngFor="let campo of columnasTabla">
+                  {{ campo.etiqueta }}
+                </th>
+
+                <th *ngIf="modulo === 'historial'">
+                  Comprobante
+                </th>
+
+                <th style="width: 8rem; text-align: right;">
+                  {{ isAdmin ? 'Acciones' : 'Detalle' }}
+                </th>
+
+              </tr>
+
+            </ng-template>
+
+            <!-- FILAS DE LA TABLA -->
+
+            <ng-template pTemplate="body" let-row>
+
+              <tr>
+
+                <td *ngIf="isAdmin">
+                  <strong>#{{ row.id }}</strong>
+                </td>
+
+                <td *ngFor="let campo of columnasTabla">
+                  {{ displayValue(row, campo) }}
+                </td>
+
+                <td *ngIf="modulo === 'historial'">
+
+                  <span
+                    *ngIf="row.url; else sinComprobante"
+                    class="text-green-600"
+                  >
+
+                    <i
+                      class="pi pi-check-circle mr-1"
+                      aria-hidden="true"
+                    ></i>
+
+                    Disponible
+
+                  </span>
+
+                  <ng-template #sinComprobante>
+
+                    <span class="text-color-secondary">
+                      Sin archivo
+                    </span>
+
+                  </ng-template>
+
+                </td>
+
+                <td style="text-align: right; white-space: nowrap;">
+
+                  <!-- VER DETALLE: ADMINISTRADOR Y TUTOR -->
+
                   <button
                     pButton
                     type="button"
@@ -168,561 +312,475 @@
                     rounded
                     text
                     severity="info"
-                    (click)="view(row)"
-                    title="Ver vacuna"
+                    title="Ver detalle"
+                    aria-label="Ver detalle de vacunación"
+                    (click)="openRecord(row, true)"
+                    [disabled]="busy || !loaded"
                   ></button>
 
-                <button
+                  <!-- EDITAR: SOLO ADMINISTRADOR -->
 
-                  pButton
-
-                  type="button"
-
-                  *ngIf="isAdmin"
+                  <button
+                    *ngIf="isAdmin"
+                    pButton
+                    type="button"
                     icon="pi pi-pencil"
+                    rounded
+                    text
+                    severity="secondary"
+                    title="Editar"
+                    aria-label="Editar registro"
+                    (click)="openRecord(row, false)"
+                    [disabled]="busy || !loaded"
+                  ></button>
 
-                  rounded
+                </td>
 
-                  text
+              </tr>
 
-                  severity="secondary"
+            </ng-template>
 
-                  (click)="edit(row)"
+            <!-- TABLA SIN REGISTROS -->
 
-                  title="Editar"
+            <ng-template pTemplate="emptymessage">
 
-                ></button>
+              <tr>
 
-                <button
+                <td
+                  [attr.colspan]="
+                    columnasTabla.length +
+                    (isAdmin ? 1 : 0) +
+                    (modulo === 'historial' ? 2 : 1)
+                  "
+                  class="empty-msg"
+                >
 
-                  pButton
+                  <i
+                    class="pi pi-inbox text-3xl block mb-3"
+                    aria-hidden="true"
+                  ></i>
 
-                  type="button"
+                  {{
+                    loadError
+                      ? 'No se pudieron consultar los registros.'
+                      : 'No hay registros para mostrar.'
+                  }}
 
-                  *ngIf="isAdmin"
-                    icon="pi pi-trash"
+                </td>
 
-                  rounded
+              </tr>
 
-                  text
+            </ng-template>
 
-                  severity="danger"
+          </p-table>
 
-                  (click)="openDeleteConfirm(row)"
+        </div>
 
-                  title="Eliminar"
+        <!-- TOTAL DE REGISTROS -->
 
-                ></button>
+        <small class="help">
 
-              </td>
+          Total: {{ filasFiltradas.length }} registros
 
-            </tr>
-
-          </ng-template>
-
-          <ng-template pTemplate="emptymessage">
-
-            <tr>
-
-              <td colspan="8" style="text-align: center; padding: 1.5rem">
-
-                No hay vacunas registradas.
-
-              </td>
-
-            </tr>
-
-          </ng-template>
-
-        </p-table>
+        </small>
 
       </div>
 
     </div>
 
+    <!-- ==================================== -->
+    <!-- VENTANA DE DETALLE Y REGISTRO         -->
+    <!-- ==================================== -->
+
     <p-dialog
-
+      *ngIf="canRead && dialogVisible"
       [(visible)]="dialogVisible"
-
       [modal]="true"
-
       [closable]="false"
-
       [draggable]="false"
-
       [dismissableMask]="false"
-
-      [breakpoints]="{ '1200px': '45vw', '960px': '60vw', '640px': '92vw' }"
-
-      [style]="{ width: '45vw', maxWidth: '760px' }"
-
-      [baseZIndex]="10000"
-
-      [header]="readOnlyMode ? 'Consultar vacuna' : (editingId ? 'Editar vacuna' : 'Nueva vacuna')"
-
+      [closeOnEscape]="false"
+      [header]="
+        readOnlyMode && modulo === 'historial'
+          ? 'Detalle de vacunación'
+          : dialogTitle
+      "
+      [style]="{
+        width: '760px',
+        maxWidth: '92vw'
+      }"
+      [breakpoints]="{
+        '960px': '80vw',
+        '640px': '92vw'
+      }"
     >
 
-      <div class="dialog-content">
+      <!-- IDENTIFICADOR DEL REGISTRO -->
 
-        <p-steps [model]="steps" [activeIndex]="stepIndex"></p-steps>
+      <div
+        *ngIf="editingId !== null && isAdmin"
+        class="help mb-3"
+      >
 
-        <form [formGroup]="form" class="p-fluid">
+        ID del registro:
 
-          <ng-container *ngIf="stepIndex === 0">
-
-            <div class="form-grid">
-
-              <div class="field">
-
-                <label for="cartilla_medica_id">Cartilla médica *</label>
-
-                <p-select
-
-                  inputId="cartilla_medica_id"
-
-                  [options]="cartillas"
-
-                  optionLabel="id"
-
-                  optionValue="id"
-
-                  formControlName="cartilla_medica_id"
-
-                  placeholder="Seleccione cartilla"
-
-                  [showClear]="true"
-
-                  class="w-full"
-
-                ></p-select>
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="
-
-                    c('cartilla_medica_id').touched &&
-
-                    c('cartilla_medica_id').hasError('required')
-
-                  "
-
-                >
-
-                  La cartilla médica es obligatoria.
-
-                </small>
-
-              </div>
-
-              <div class="field">
-
-                <label for="tipo">Tipo de vacuna *</label>
-
-                <input
-
-                  id="tipo"
-
-                  pInputText
-
-                  formControlName="tipo"
-
-                  placeholder="Ej: Antirrábica"
-
-                  maxlength="80"
-
-                />
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('tipo').touched && c('tipo').hasError('required')"
-
-                >
-
-                  El tipo de vacuna es obligatorio.
-
-                </small>
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('tipo').touched && c('tipo').hasError('minlength')"
-
-                >
-
-                  Debe tener al menos 3 caracteres.
-
-                </small>
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('tipo').touched && c('tipo').hasError('maxlength')"
-
-                >
-
-                  Máximo 80 caracteres.
-
-                </small>
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('tipo').touched && c('tipo').hasError('pattern')"
-
-                >
-
-                  Solo letras, números y símbolos permitidos (- . , ( )).
-
-                </small>
-
-                <small class="help">
-
-                  Ej: “Antirrábica”, “Moquillo”, “Parvovirus”.
-
-                </small>
-
-              </div>
-
-              <div class="field" style="grid-column: 1 / -1">
-
-                <label for="producto">Producto</label>
-
-                <input
-
-                  id="producto"
-
-                  pInputText
-
-                  formControlName="producto"
-
-                  placeholder="Nombre comercial / lote"
-
-                  maxlength="120"
-
-                />
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('producto').touched && c('producto').hasError('maxlength')"
-
-                >
-
-                  Máximo 120 caracteres.
-
-                </small>
-
-              </div>
-
-            </div>
-
-            <div class="step-actions">
-
-              <div></div>
-
-              <div class="step-actions-right">
-
-                <button
-
-                  pButton
-
-                  type="button"
-
-                  [label]="readOnlyMode ? 'Cerrar' : 'Cancelar'"
-
-                  icon="pi pi-times"
-
-                  class="p-button-text"
-
-                  (click)="closeDialog()"
-
-                ></button>
-
-                <button
-
-                  pButton
-
-                  type="button"
-
-                  label="Siguiente"
-
-                  icon="pi pi-arrow-right"
-
-                  iconPos="right"
-
-                  (click)="nextStep()"
-
-                ></button>
-
-              </div>
-
-            </div>
-
-          </ng-container>
-
-          <ng-container *ngIf="stepIndex === 1">
-
-            <div class="form-grid">
-
-              <div class="field">
-
-                <label for="fecha_aplicacion">Fecha de aplicación *</label>
-
-                <input
-
-                  id="fecha_aplicacion"
-
-                  pInputText
-
-                  type="date"
-
-                  formControlName="fecha_aplicacion"
-
-                />
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="
-
-                    c('fecha_aplicacion').touched &&
-
-                    c('fecha_aplicacion').hasError('required')
-
-                  "
-
-                >
-
-                  La fecha de aplicación es obligatoria.
-
-                </small>
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="
-
-                    c('fecha_aplicacion').touched &&
-
-                    c('fecha_aplicacion').hasError('futureDate')
-
-                  "
-
-                >
-
-                  La fecha de aplicación no puede ser futura.
-
-                </small>
-
-              </div>
-
-              <div class="field">
-
-                <label for="proxima_dosis">Próxima dosis</label>
-
-                <input
-
-                  id="proxima_dosis"
-
-                  pInputText
-
-                  type="date"
-
-                  formControlName="proxima_dosis"
-
-                />
-
-                <small class="p-error" *ngIf="form.touched && form.hasError('dateOrder')">
-
-                  La próxima dosis no puede ser menor que la fecha de aplicación.
-
-                </small>
-
-                <small class="help">
-
-                  Opcional. Útil para control y recordatorios.
-
-                </small>
-
-              </div>
-
-              <div class="field" style="grid-column: 1 / -1">
-
-                <label for="veterinaria">Veterinaria</label>
-
-                <input
-
-                  id="veterinaria"
-
-                  pInputText
-
-                  formControlName="veterinaria"
-
-                  placeholder="Nombre de la veterinaria"
-
-                  maxlength="120"
-
-                />
-
-                <small
-
-                  class="p-error"
-
-                  *ngIf="c('veterinaria').touched && c('veterinaria').hasError('maxlength')"
-
-                >
-
-                  Máximo 120 caracteres.
-
-                </small>
-
-              </div>
-
-            </div>
-
-            <div class="step-actions">
-
-              <button
-
-                pButton
-
-                type="button"
-
-                label="Atrás"
-
-                icon="pi pi-arrow-left"
-
-                class="p-button-text"
-
-                (click)="prevStep()"
-
-              ></button>
-
-              <div class="step-actions-right">
-
-                <button
-
-                  pButton
-
-                  type="button"
-
-                  [label]="readOnlyMode ? 'Cerrar' : 'Cancelar'"
-
-                  icon="pi pi-times"
-
-                  class="p-button-text"
-
-                  (click)="closeDialog()"
-
-                ></button>
-
-                <button
-
-                  pButton
-
-                  type="button"
-
-                  *ngIf="isAdmin && !readOnlyMode"
-                    label="Guardar"
-
-                  icon="pi pi-check"
-
-                  (click)="save()"
-
-                ></button>
-
-              </div>
-
-            </div>
-
-          </ng-container>
-
-        </form>
+        <strong>#{{ editingId }}</strong>
 
       </div>
 
-    </p-dialog>
+      <!-- INFORMACIÓN DEL DETALLE -->
 
-    <p-dialog
+      <div
+        *ngIf="readOnlyMode && modulo === 'historial'"
+        class="step-guide"
+      >
 
-      *ngIf="isAdmin"
-        [(visible)]="confirmVisible"
+        <strong>
 
-      [modal]="true"
+          <i
+            class="pi pi-heart mr-2"
+            aria-hidden="true"
+          ></i>
 
-      [closable]="false"
+          Información de la vacuna aplicada
 
-      [draggable]="false"
+        </strong>
 
-      [dismissableMask]="false"
-
-      [style]="{ width: '380px', maxWidth: '92vw' }"
-
-      [baseZIndex]="11000"
-
-      header="Confirmar eliminación"
-
-    >
-
-      <div class="flex flex-column gap-3" style="text-align: center">
-
-        <i class="pi pi-exclamation-triangle danger-icon"></i>
-
-        <p class="m-0">
-
-          ¿Seguro que desea eliminar la vacuna?<br />
-
-          <strong>"{{ vacunaToDelete?.tipo }}"</strong>
-
+        <p>
+          Consulta los datos registrados por el administrador.
         </p>
 
       </div>
 
-      <div class="flex justify-content-end gap-2 mt-4">
+      <form
+        [formGroup]="form"
+        (ngSubmit)="save()"
+        class="form-grid"
+      >
 
-        <button
+        <!-- CAMPOS DEL REGISTRO -->
 
-          pButton
+        <div
+          *ngFor="let campo of config.campos"
+          class="field"
+          [class.full-width]="
+            campo.tipo === 'textarea' ||
+            campo.tipo === 'text'
+          "
+        >
 
-          type="button"
+          <label [attr.for]="campo.clave">
 
-          label="Cancelar"
+            {{ campo.etiqueta }}
 
-          icon="pi pi-times"
+            <span *ngIf="campo.requerido && !readOnlyMode">
+              *
+            </span>
 
-          class="p-button-text"
+          </label>
 
-          (click)="cancelDelete()"
+          <!-- ==================================== -->
+          <!-- SOLO LECTURA: DETALLE                -->
+          <!-- ==================================== -->
 
-        ></button>
+          <ng-container *ngIf="readOnlyMode; else editable">
 
-        <button
+            <div
+              class="p-3 border-1 surface-border border-round"
+              style="overflow-wrap: anywhere; white-space: pre-wrap;"
+            >
 
-          pButton
+              {{
+                displayValue(
+                  form.getRawValue(),
+                  campo
+                )
+              }}
 
-          type="button"
+            </div>
 
-          label="Eliminar"
+          </ng-container>
 
-          icon="pi pi-trash"
+          <!-- ==================================== -->
+          <!-- FORMULARIO EDITABLE: ADMINISTRADOR   -->
+          <!-- ==================================== -->
 
-          severity="danger"
+          <ng-template #editable>
 
-          (click)="confirmDelete()"
+            <ng-container [ngSwitch]="campo.tipo">
 
-        ></button>
+              <!-- SELECCIÓN -->
 
-      </div>
+              <p-select
+                *ngSwitchCase="'select'"
+                [inputId]="campo.clave"
+                [options]="opcionesCampos[campo.clave] || []"
+                optionLabel="nombre"
+                optionValue="id"
+                [formControlName]="campo.clave"
+                [filter]="true"
+                filterBy="nombre"
+                [showClear]="!campo.requerido"
+                placeholder="Seleccione"
+                emptyMessage="No hay opciones disponibles. Revisa la ayuda debajo del campo."
+                emptyFilterMessage="No se encontraron coincidencias."
+                appendTo="body"
+                class="w-full"
+                (onChange)="onFieldChange(campo.clave)"
+              ></p-select>
+
+              <!-- TEXTO -->
+
+              <input
+                *ngSwitchCase="'text'"
+                pInputText
+                type="text"
+                [id]="campo.clave"
+                [formControlName]="campo.clave"
+                [maxlength]="campo.maxLength || 100"
+                autocomplete="off"
+                placeholder="Ingrese el nombre"
+              />
+
+              <!-- NÚMERO -->
+
+              <input
+                *ngSwitchCase="'number'"
+                pInputText
+                type="number"
+                [id]="campo.clave"
+                [formControlName]="campo.clave"
+                [min]="campo.min ?? 0"
+                [max]="campo.max ?? 32767"
+                step="1"
+              />
+
+              <!-- FECHA -->
+
+              <input
+                *ngSwitchCase="'date'"
+                pInputText
+                type="date"
+                [id]="campo.clave"
+                [formControlName]="campo.clave"
+                [attr.max]="
+                  campo.clave === 'fecha_aplicacion'
+                    ? maxFecha
+                    : null
+                "
+              />
+
+              <!-- OBSERVACIONES -->
+
+              <textarea
+                *ngSwitchCase="'textarea'"
+                class="p-inputtext"
+                rows="4"
+                [id]="campo.clave"
+                [formControlName]="campo.clave"
+                placeholder="Ingrese una observación"
+              ></textarea>
+
+            </ng-container>
+
+            <!-- ESPECIE DE LA MASCOTA -->
+
+            <small
+              *ngIf="
+                modulo === 'asignaciones' &&
+                campo.clave === 'mascota' &&
+                especieMascota
+              "
+              class="field-note"
+            >
+
+              Especie de la mascota:
+
+              <strong>{{ especieMascota }}</strong>
+
+            </small>
+
+            <!-- AYUDA DEL CAMPO -->
+
+            <small
+              *ngIf="ayudaCampo(campo) as ayuda"
+              class="help field-note"
+            >
+              {{ ayuda }}
+            </small>
+
+            <!-- CAMPOS INMUTABLES -->
+
+            <small
+              *ngIf="editingId !== null && campo.inmutable"
+              class="help"
+            >
+              Este campo no puede modificarse.
+            </small>
+
+            <!-- VALIDACIÓN -->
+
+            <small
+              *ngIf="fieldError(campo.clave) as error"
+              class="p-error"
+            >
+              {{ error }}
+            </small>
+
+          </ng-template>
+
+        </div>
+
+        <!-- ==================================== -->
+        <!-- COMPROBANTE DE VACUNACIÓN            -->
+        <!-- ==================================== -->
+
+        <ng-container *ngIf="modulo === 'historial'">
+
+          <div class="field full-width">
+
+            <label>Comprobante de vacunación</label>
+
+            <div
+              class="p-3 border-1 surface-border border-round"
+            >
+
+              <span
+                *ngIf="comprobanteDisponible; else sinArchivoDetalle"
+                class="text-green-600"
+              >
+
+                <i
+                  class="pi pi-check-circle mr-2"
+                  aria-hidden="true"
+                ></i>
+
+                Existe un comprobante registrado.
+
+              </span>
+
+              <ng-template #sinArchivoDetalle>
+
+                <span class="help">
+
+                  <i
+                    class="pi pi-file mr-2"
+                    aria-hidden="true"
+                  ></i>
+
+                  No se registró un comprobante de vacunación.
+
+                </span>
+
+              </ng-template>
+
+            </div>
+
+          </div>
+
+          <!-- SUBIR COMPROBANTE: SOLO ADMINISTRADOR -->
+
+          <div
+            *ngIf="isAdmin && !readOnlyMode"
+            class="field full-width"
+          >
+
+            <label for="archivoVacuna">
+
+              Adjuntar comprobante (opcional)
+
+            </label>
+
+            <input
+              id="archivoVacuna"
+              type="file"
+              class="p-inputtext"
+              accept="image/jpeg,image/png,image/webp,application/pdf"
+              (change)="onFileSelected($event)"
+              [disabled]="saving"
+            />
+
+            <small class="help">
+
+              Adjunta una foto del carnet o un certificado
+              veterinario si lo tienes. Puedes guardar sin archivo.
+              Formatos permitidos: JPG, PNG, WebP o PDF.
+              Tamaño máximo: 5 MB.
+
+            </small>
+
+            <small
+              *ngIf="archivo"
+              class="help"
+            >
+
+              Archivo seleccionado: {{ archivo.name }}
+
+            </small>
+
+          </div>
+
+        </ng-container>
+
+        <!-- ERROR DEL FORMULARIO -->
+
+        <div
+          *ngIf="formError"
+          class="error-box full-width"
+          role="alert"
+        >
+
+          <i
+            class="pi pi-exclamation-circle mr-2"
+            aria-hidden="true"
+          ></i>
+
+          {{ formError }}
+
+        </div>
+
+      </form>
+
+      <!-- ==================================== -->
+      <!-- BOTONES DE LA VENTANA                -->
+      <!-- ==================================== -->
+
+      <ng-template pTemplate="footer">
+
+        <div class="actions-right">
+
+          <!-- CERRAR DETALLE -->
+
+          <button
+            pButton
+            type="button"
+            [label]="readOnlyMode ? 'Cerrar' : 'Cancelar'"
+            icon="pi pi-times"
+            class="p-button-text"
+            (click)="closeDialog()"
+            [disabled]="saving"
+          ></button>
+
+          <!-- GUARDAR: SOLO ADMINISTRADOR -->
+
+          <button
+            *ngIf="isAdmin && !readOnlyMode"
+            pButton
+            type="button"
+            [label]="
+              editingId === null
+                ? 'Guardar'
+                : 'Actualizar'
+            "
+            icon="pi pi-check"
+            (click)="save()"
+            [loading]="saving"
+            [disabled]="busy || !loaded || form.invalid"
+          ></button>
+
+        </div>
+
+      </ng-template>
 
     </p-dialog>
 

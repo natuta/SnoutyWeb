@@ -1,20 +1,29 @@
+
 <p-toast position="top-center" styleClass="snouty-toast-center"></p-toast>
 
-<div class="snouty-page" [ngStyle]="{ 'background-image': bgStyle }">
+<div class="snouty-page">
   <div class="snouty-shell">
-    <div *ngIf="isAdoptante; else contenido" class="deny-card">
+
+    <div *ngIf="!canRead; else contenido" class="deny-card" role="alert">
       <h3 class="m-0">Acceso denegado</h3>
       <p class="mt-2 mb-0">
-        Esta sección es solo para <strong>tutores</strong> y <strong>administradores</strong>.
+        Debes iniciar sesión con un usuario autorizado.
       </p>
     </div>
 
     <ng-template #contenido>
+
       <div class="snouty-card">
+
         <div class="snouty-card-head">
           <div class="snouty-card-title">
             <h2>Fotos de Mascotas</h2>
-            <p class="snouty-card-sub">Sube y administra imágenes asociadas a tus mascotas.</p>
+
+            <p class="snouty-card-sub">
+              {{ canAdd
+                ? 'Sube y administra imágenes asociadas a tus mascotas.'
+                : 'Consulta las fotografías de las mascotas autorizadas.' }}
+            </p>
           </div>
 
           <button
@@ -25,12 +34,34 @@
             icon="pi pi-plus"
             class="snouty-btn-primary"
             (click)="openNew()"
+            [disabled]="busy || !!loadError || !mascotas.length"
           ></button>
         </div>
 
-        <div *ngIf="loading" class="centered" style="padding: 1.25rem;">
+        <div *ngIf="loadError" class="centered" role="alert">
+          <p>{{ loadError }}</p>
+
+          <button
+            pButton
+            type="button"
+            label="Reintentar"
+            icon="pi pi-refresh"
+            (click)="loadData()"
+            [disabled]="busy"
+          ></button>
+        </div>
+
+        <div
+          *ngIf="loading"
+          class="centered"
+          style="padding:1.25rem;"
+          role="status"
+        >
           <p-progressSpinner></p-progressSpinner>
-          <div class="muted-dark" style="margin-top: 0.75rem;">Cargando...</div>
+
+          <div class="muted-dark" style="margin-top:.75rem;">
+            Cargando...
+          </div>
         </div>
 
         <p-table
@@ -39,66 +70,146 @@
           [value]="fotos"
           [paginator]="true"
           [rows]="10"
+          [scrollable]="true"
           dataKey="id"
           [tableStyle]="{ 'min-width': '60rem' }"
         >
+
           <ng-template pTemplate="header">
             <tr>
               <th style="width:5rem">ID</th>
               <th>Mascota</th>
-              <th>URL</th>
+              <th>Fotografía</th>
               <th>Fecha</th>
-              <th style="width:8rem; text-align:right;">Acciones</th>
+              <th style="width:10rem;text-align:right;">
+                Acciones
+              </th>
             </tr>
           </ng-template>
 
           <ng-template pTemplate="body" let-row>
             <tr>
+
               <td>{{ row.id }}</td>
-              <td>{{ nombreMascota(row.mascota_id) }}</td>
-              <td style="word-break: break-all;">{{ row.imagen_url || row.s3_url || '-' }}</td>
-              <td>{{ row.fecha }}</td>
+
+              <td>{{ nombreMascota(row.mascota) }}</td>
+
+              <td>
+                <button type="button" class="photo-thumb" (click)="view(row)"
+                  [disabled]="busy" aria-label="Ampliar fotografía">
+                  <img *ngIf="row.s3_url && !failedImages.has(row.id); else noThumb"
+                    [src]="row.s3_url" [alt]="'Foto de ' + nombreMascota(row.mascota)"
+                    loading="lazy" decoding="async" referrerpolicy="no-referrer"
+                    (error)="thumbnailFailed(row.id, row.s3_url)" />
+                  <ng-template #noThumb><i class="pi pi-image" aria-hidden="true"></i></ng-template>
+                </button>
+                <small class="muted" style="display:block;">AWS S3 privado</small>
+              </td>
+
+              <td>{{ row.fecha | date:'dd/MM/yyyy HH:mm' }}</td>
+
               <td class="actions-cell">
+
+                <button
+                  pButton
+                  type="button"
+                  icon="pi pi-eye"
+                  rounded
+                  text
+                  severity="info"
+                  title="Ver foto"
+                  aria-label="Ver foto"
+                  (click)="view(row)"
+                  [disabled]="busy"
+                ></button>
+
+                <button
+                  *ngIf="canAdd"
+                  pButton
+                  type="button"
+                  icon="pi pi-pencil"
+                  rounded
+                  text
+                  severity="secondary"
+                  title="Editar foto"
+                  aria-label="Editar foto"
+                  (click)="edit(row)"
+                  [disabled]="busy"
+                ></button>
+
                 <button
                   *ngIf="canDelete"
                   pButton
+                  type="button"
                   icon="pi pi-trash"
                   rounded
                   text
                   severity="danger"
-                  type="button"
+                  title="Eliminar foto"
+                  aria-label="Eliminar foto"
                   (click)="openDeleteConfirm(row)"
+                  [disabled]="busy"
                 ></button>
+
               </td>
             </tr>
           </ng-template>
 
           <ng-template pTemplate="emptymessage">
             <tr>
-              <td colspan="5" class="empty-msg">No hay fotos registradas.</td>
+              <td colspan="5" class="empty-msg">
+                {{ loadError
+                  ? 'No se pudo obtener la lista.'
+                  : 'No hay fotos registradas.' }}
+              </td>
             </tr>
           </ng-template>
+
         </p-table>
+
       </div>
 
       <p-dialog
+        *ngIf="canAdd"
         [(visible)]="dialogVisible"
         [modal]="true"
         [closable]="false"
         [draggable]="false"
-        [breakpoints]="{ '1200px': '45vw', '960px': '60vw', '640px': '92vw' }"
+        [breakpoints]="{
+          '1200px': '45vw',
+          '960px': '60vw',
+          '640px': '92vw'
+        }"
         [style]="{ width: '44vw', maxWidth: '560px' }"
         [baseZIndex]="10000"
         [dismissableMask]="false"
-        header="Nueva foto"
+        [closeOnEscape]="false"
+        [header]="editingId === null ? 'Nueva foto' : 'Editar foto'"
       >
+
         <div class="dialog-wrap">
-          <form [formGroup]="form" class="p-fluid" style="display:flex; flex-direction:column; gap:1rem;">
+
+          <form
+            [formGroup]="form"
+            class="p-fluid"
+            style="display:flex;flex-direction:column;gap:1rem;"
+          >
+
             <div class="step-row">
-              <span class="step-chip"><i class="pi pi-check-circle"></i> Paso 1: Mascota</span>
+
+              <span class="step-chip">
+                <i class="pi pi-check-circle"></i>
+                Paso 1: Mascota
+              </span>
+
               <div class="field">
-                <label>Mascota *</label>
+
+                <label for="fotoMascota">
+                  Mascota *
+                </label>
+
                 <p-autoComplete
+                  inputId="fotoMascota"
                   formControlName="mascota"
                   [suggestions]="mascotasFiltradas"
                   (completeMethod)="filtrarMascotas($event)"
@@ -110,83 +221,212 @@
                   placeholder="Escribe el nombre de tu mascota"
                   class="w-full"
                 >
+
                   <ng-template pTemplate="item" let-m>
                     <div class="flex flex-column">
-                      <span class="font-medium">{{ m?.nombre || 'Sin nombre' }}</span>
+
+                      <span class="font-medium">
+                        {{ m.nombre }}
+                      </span>
+
                       <small class="text-color-secondary">
-                        {{ m?.especie_nombre || '' }}{{ m?.raza_nombre ? '• ' + m.raza_nombre : '' }}
+                        {{ m.especie_nombre || '' }}
+                        {{ m.raza_nombre ? ' • ' + m.raza_nombre : '' }}
                       </small>
+
                     </div>
                   </ng-template>
-                  <ng-template pTemplate="selectedItem" let-m>
-                    <span>{{ m?.nombre || '' }}</span>
-                  </ng-template>
+
                 </p-autoComplete>
 
-                <small class="hint muted">(Solo aparecen tus mascotas si eres tutor.)</small>
-                <small *ngIf="mascotaCtrl?.invalid && mascotaCtrl?.touched" class="p-error">Debe seleccionar una mascota.</small>
+                <small class="hint muted">
+                  {{ editingId === null
+                    ? 'Solo aparecen tus mascotas.'
+                    : 'No se puede cambiar la mascota de una fotografía.' }}
+                </small>
+
+                <small
+                  *ngIf="mascotaCtrl.invalid && mascotaCtrl.touched"
+                  class="p-error"
+                >
+                  Debe seleccionar una mascota.
+                </small>
+
               </div>
             </div>
 
             <div class="step-row">
-              <span class="step-chip"><i class="pi pi-image"></i> Paso 2: Fotos</span>
+
+              <span class="step-chip">
+                <i class="pi pi-image"></i>
+                Paso 2: Fotos
+              </span>
+
               <div class="field">
-                <label>Fotos *</label>
+
+                <label>
+                  {{ editingId === null
+                    ? 'Fotos *'
+                    : 'Reemplazar imagen (opcional)' }}
+                </label>
 
                 <div class="flex gap-2 align-items-center mb-2">
-                  <button pButton type="button" label="Seleccionar fotos" icon="pi pi-upload" (click)="pickFiles()"></button>
+
                   <button
-                    *ngIf="selectedFiles.length > 0"
+                    pButton
+                    type="button"
+                    [label]="editingId === null
+                      ? 'Seleccionar fotos'
+                      : 'Seleccionar imagen'"
+                    icon="pi pi-upload"
+                    (click)="pickFiles()"
+                    [disabled]="busy"
+                  ></button>
+
+                  <button
+                    *ngIf="selectedFiles.length"
                     pButton
                     type="button"
                     label="Quitar todas"
                     icon="pi pi-times"
                     class="p-button-text p-button-sm"
                     (click)="clearSelectedFiles()"
+                    [disabled]="busy"
                   ></button>
+
                 </div>
 
-                <input #fileInput type="file" accept="image/*" multiple (change)="onFilesSelected($event)" style="display:none" />
+                <input
+                  #fileInput
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  [multiple]="editingId === null"
+                  (change)="onFilesSelected($event)"
+                  [disabled]="busy"
+                  style="display:none"
+                />
 
-                <small class="muted hint">Máx. {{ MAX_FILES }} imágenes • Máx. {{ MAX_FILE_MB }}MB por imagen</small>
+                <small class="muted hint">
+                  JPG, PNG o WebP •
+                  Máx. {{ maxFiles }} imágenes •
+                  {{ MAX_FILE_MB }} MB por imagen
+                </small>
 
-                <div *ngIf="selectedFiles.length > 0" class="thumb-grid">
-                  <div *ngFor="let sf of selectedFiles; let i = index" class="thumb">
-                    <div class="thumb-box"><img [src]="sf.preview" [alt]="sf.file.name" /></div>
-                    <div class="file-name">{{ sf.file.name }}</div>
-                    <button pButton type="button" icon="pi pi-times" class="p-button-text p-button-sm" (click)="removeFile(i)"></button>
+                <div
+                  *ngIf="selectedFiles.length"
+                  class="thumb-grid"
+                >
+
+                  <div
+                    *ngFor="let sf of selectedFiles; let i = index"
+                    class="thumb"
+                  >
+
+                    <div class="thumb-box">
+                      <img
+                        [src]="sf.preview"
+                        [alt]="sf.file.name"
+                      />
+                    </div>
+
+                    <div class="file-name">
+                      {{ sf.file.name }}
+                    </div>
+
+                    <button
+                      pButton
+                      type="button"
+                      icon="pi pi-times"
+                      class="p-button-text p-button-sm"
+                      aria-label="Quitar imagen"
+                      (click)="removeFile(i)"
+                      [disabled]="busy"
+                    ></button>
+
                   </div>
                 </div>
 
-                <small *ngIf="!selectedFiles.length && showFilesError" class="p-error">Debe seleccionar al menos una imagen.</small>
+                <small
+                  *ngIf="showFilesError"
+                  class="p-error"
+                >
+                  Debe seleccionar al menos una imagen válida.
+                </small>
+
               </div>
             </div>
 
             <div class="step-row">
-              <span class="step-chip"><i class="pi pi-calendar"></i> Paso 3: Fecha</span>
+
+              <span class="step-chip">
+                <i class="pi pi-calendar"></i>
+                Paso 3: Fecha
+              </span>
+
               <div class="field">
-                <label>Fecha *</label>
-                <input pInputText type="date" formControlName="fecha" class="w-full" />
-                <small *ngIf="fechaCtrl?.invalid && fechaCtrl?.touched" class="p-error">{{ fechaErrorMessage() }}</small>
+
+                <label for="fotoFecha">
+                  Fecha *
+                </label>
+
+                <input
+                  id="fotoFecha"
+                  pInputText
+                  type="datetime-local"
+                  step="1"
+                  formControlName="fecha"
+                  class="w-full"
+                />
+
+                <small
+                  *ngIf="fechaCtrl.invalid && fechaCtrl.touched"
+                  class="p-error"
+                >
+                  {{ fechaErrorMessage() }}
+                </small>
+
               </div>
             </div>
+
           </form>
         </div>
 
-        <div class="flex justify-content-end gap-2 mt-3" style="margin-top:1.5rem;">
-          <button pButton label="Cancelar" icon="pi pi-times" (click)="closeDialog()" class="p-button-text" type="button"></button>
+        <div
+          class="flex justify-content-end gap-2 mt-3"
+          style="margin-top:1.5rem;"
+        >
+
           <button
             pButton
-            label="Guardar"
+            label="Cancelar"
+            icon="pi pi-times"
+            (click)="closeDialog()"
+            class="p-button-text"
+            type="button"
+            [disabled]="saving"
+          ></button>
+
+          <button
+            pButton
+            [label]="editingId === null ? 'Guardar' : 'Actualizar'"
             icon="pi pi-check"
             (click)="save()"
-            [disabled]="form.invalid || selectedFiles.length === 0 || loading"
+            [loading]="saving"
+            [disabled]="
+              !canAdd ||
+              busy ||
+              form.invalid ||
+              (editingId === null && !selectedFiles.length)
+            "
             type="button"
           ></button>
+
         </div>
+
       </p-dialog>
 
       <p-dialog
+        *ngIf="canDelete"
         [(visible)]="confirmVisible"
         [modal]="true"
         [closable]="false"
@@ -194,20 +434,100 @@
         [style]="{ width: '380px', maxWidth: '92vw' }"
         [baseZIndex]="11000"
         [dismissableMask]="false"
+        [closeOnEscape]="false"
         header="Confirmar eliminación"
       >
+
         <div class="flex flex-column gap-3 centered">
-          <i class="pi pi-exclamation-triangle" style="font-size:2rem;"></i>
+
+          <i
+            class="pi pi-exclamation-triangle"
+            style="font-size:2rem;"
+          ></i>
+
           <ng-container *ngIf="fotoToDelete as f">
-            <p class="m-0">¿Seguro que desea eliminar la foto de <br /><strong>"{{ nombreMascota(f.mascota_id) }}"</strong>?</p>
+
+            <p class="m-0">
+              ¿Seguro que desea eliminar la foto de
+              <br />
+              <strong>"{{ nombreMascota(f.mascota) }}"</strong>?
+            </p>
+
           </ng-container>
+
         </div>
 
         <div class="flex justify-content-end gap-2 mt-4">
-          <button pButton label="Cancelar" icon="pi pi-times" class="p-button-text" type="button" (click)="cancelDelete()"></button>
-          <button pButton label="Eliminar" icon="pi pi-trash" severity="danger" type="button" [disabled]="loading" (click)="confirmDelete()"></button>
+
+          <button
+            pButton
+            label="Cancelar"
+            icon="pi pi-times"
+            class="p-button-text"
+            type="button"
+            (click)="cancelDelete()"
+            [disabled]="deleting"
+          ></button>
+
+          <button
+            pButton
+            label="Eliminar"
+            icon="pi pi-trash"
+            severity="danger"
+            type="button"
+            [loading]="deleting"
+            [disabled]="!canDelete || busy || !fotoToDelete"
+            (click)="confirmDelete()"
+          ></button>
+
         </div>
+
       </p-dialog>
+
+      <p-dialog
+        [(visible)]="previewVisible"
+        [modal]="true"
+        [draggable]="false"
+        [style]="{ width: '560px', maxWidth: '92vw' }"
+        [baseZIndex]="11000"
+        header="Fotografía"
+        (onHide)="closePreview()"
+      >
+
+        <div class="photo-viewer">
+          <div *ngIf="viewing; else photoContent" class="centered" role="status">
+            <p-progressSpinner></p-progressSpinner>
+            <p>Cargando fotografía...</p>
+          </div>
+          <ng-template #photoContent>
+            <img *ngIf="previewUrl as imageUrl; else unavailable" [src]="imageUrl"
+              alt="Fotografía de mascota" referrerpolicy="no-referrer"
+              (error)="previewImageFailed(imageUrl)" />
+            <ng-template #unavailable>
+              <div class="centered" role="status">
+                <i class="pi pi-image" aria-hidden="true" style="font-size:2rem;"></i>
+                <p>{{ previewFailed ? 'No se pudo cargar la fotografía.' : 'Fotografía no disponible.' }}</p>
+              </div>
+            </ng-template>
+          </ng-template>
+        </div>
+        <div *ngIf="previewUrl as url">
+          <p class="muted">Alojamiento: AWS S3 privado.</p>
+          <label for="signedPhotoUrl">URL firmada temporal</label>
+          <input id="signedPhotoUrl" pInputText type="text" class="url-field"
+            [value]="url" readonly autocomplete="off" spellcheck="false" />
+          <small class="muted">El enlace caduca y concede acceso temporal a la imagen. No lo compartas públicamente.</small>
+          <div class="photo-actions">
+            <button pButton type="button" label="Copiar URL" icon="pi pi-copy"
+              (click)="copyPreviewUrl()" [disabled]="viewing"></button>
+            <a class="p-button" [href]="url" target="_blank" rel="noopener noreferrer"
+              referrerpolicy="no-referrer"><i class="pi pi-external-link" aria-hidden="true"></i> Abrir imagen</a>
+          </div>
+        </div>
+
+      </p-dialog>
+
     </ng-template>
+
   </div>
 </div>

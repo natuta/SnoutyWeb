@@ -2,351 +2,769 @@
 
 <div class="auth-bg">
   <div class="auth-card">
-    <div class="auth-card__header">
-      <h2 class="auth-card__title">Crear Cuenta</h2>
-      <p class="auth-card__subtitle">Registro seguro por pasos (sin scroll) ✨</p>
-    </div>
+
+    <header class="auth-card__header">
+      <h2 class="auth-card__title">Crear cuenta</h2>
+      <p class="auth-card__subtitle">
+        Registro de tutores y adoptantes
+      </p>
+    </header>
 
     <div class="auth-card__body">
-      <!-- ✅ AQUÍ ESTABA EL PROBLEMA: faltaba el formGroup -->
-      <form [formGroup]="form" (ngSubmit)="onSubmitFinal()">
-        <p-steps [model]="steps" [activeIndex]="step"></p-steps>
 
-        <!-- PASO 0 -->
-        <div class="section" *ngIf="step === 0">
-          <h4>1) Cuenta</h4>
+      <!-- REGISTRO EXITOSO -->
 
-          <div class="field">
-            <label>Rol</label>
+      <div
+        *ngIf="registered; else formulario"
+        class="status-success"
+        role="status"
+        style="text-align:center; padding:2rem;"
+      >
 
-            <div class="role-row">
-              <div class="role-pill" [class.active]="rol==='TUTOR'" (click)="setRol('TUTOR')">
-                <p-radioButton name="rol" inputId="rolTutor" value="TUTOR" formControlName="rol"></p-radioButton>
-                <label for="rolTutor">Tutor</label>
+        <i
+          class="pi pi-check-circle"
+          style="font-size:3.5rem; margin-bottom:1rem;"
+          aria-hidden="true"
+        ></i>
+
+        <h2>¡Registro exitoso!</h2>
+
+        <p>
+          Tu cuenta ha sido creada correctamente en SNOUTY.
+        </p>
+
+        <p>
+          Ya puedes iniciar sesión con tu correo electrónico
+          y contraseña.
+        </p>
+
+        <button
+          pButton
+          type="button"
+          label="Iniciar sesión"
+          icon="pi pi-sign-in"
+          (click)="goToLogin()"
+          style="margin-top:1rem;"
+        ></button>
+
+      </div>
+
+      <!-- FORMULARIO DE REGISTRO -->
+
+      <ng-template #formulario>
+
+        <form
+          [formGroup]="form"
+          (ngSubmit)="onSubmitFinal()"
+          [attr.aria-busy]="loading"
+          novalidate
+        >
+
+          <p-steps
+            [model]="steps"
+            [activeIndex]="step"
+            [readonly]="true"
+          ></p-steps>
+
+          <fieldset [disabled]="loading">
+
+            <!-- PASO 1: CUENTA -->
+
+            <section *ngIf="step === 0" class="section">
+
+              <h4>1. Cuenta</h4>
+
+              <div class="field">
+
+                <span>Rol *</span>
+
+                <div class="role-row">
+
+                  <label
+                    class="role-pill"
+                    [class.active]="rol === 'TUTOR'"
+                  >
+                    <input
+                      type="radio"
+                      formControlName="rol"
+                      value="TUTOR"
+                    />
+                    Tutor
+                  </label>
+
+                  <label
+                    class="role-pill"
+                    [class.active]="rol === 'ADOPTANTE'"
+                  >
+                    <input
+                      type="radio"
+                      formControlName="rol"
+                      value="ADOPTANTE"
+                    />
+                    Adoptante
+                  </label>
+
+                </div>
+
+                <small
+                  class="p-error"
+                  *ngIf="isInvalid('rol')"
+                >
+                  Selecciona un rol.
+                </small>
+
               </div>
 
-              <div class="role-pill" [class.active]="rol==='ADOPTANTE'" (click)="setRol('ADOPTANTE')">
-                <p-radioButton name="rol" inputId="rolAdopt" value="ADOPTANTE" formControlName="rol"></p-radioButton>
-                <label for="rolAdopt">Adoptante</label>
-              </div>
-            </div>
+              <div class="grid-2">
 
-            <small class="p-error" *ngIf="showRolError">Selecciona un rol para continuar.</small>
-          </div>
+                <!-- CORREO -->
 
-          <div class="grid-2">
-            <div class="field">
-              <label>Correo</label>
-              <input pInputText type="email" formControlName="email" placeholder="usuario@gmail.com" />
-              <small class="p-error" *ngIf="isInvalid('email')">{{ errorText('email') }}</small>
-            </div>
+                <div class="field">
 
-            <div class="field">
-              <label>Contraseña</label>
-              <input pInputText type="password" formControlName="password" placeholder="8+ con Mayús y número" />
-              <small class="hint">Ej: Snouty2026</small>
-              <small class="p-error" *ngIf="isInvalid('password')">{{ errorText('password') }}</small>
-            </div>
-          </div>
-        </div>
+                  <label for="regEmail">
+                    Correo electrónico *
+                  </label>
 
-        <!-- PASO 1 -->
-        <div class="section" *ngIf="step === 1">
-          <h4>2) Perfil</h4>
+                  <input
+                    id="regEmail"
+                    pInputText
+                    type="email"
+                    formControlName="email"
+                    maxlength="254"
+                    autocomplete="email"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    placeholder="usuario@correo.com"
+                  />
 
-          <div class="grid-2">
-            <div class="field">
-              <label>Nombres</label>
-              <input pInputText formControlName="nombres" placeholder="Ej: María Fernanda" />
-              <small class="p-error" *ngIf="isInvalid('nombres')">{{ errorText('nombres') }}</small>
-            </div>
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('email')"
+                  >
+                    {{ errorText('email') }}
+                  </small>
 
-            <div class="field">
-              <label>Apellidos</label>
-              <input pInputText formControlName="apellidos" placeholder="Ej: Pérez Gómez" />
-              <small class="p-error" *ngIf="isInvalid('apellidos')">{{ errorText('apellidos') }}</small>
-            </div>
-
-            <div class="field">
-              <label>Teléfono</label>
-              <input pInputText formControlName="telefono" placeholder="+591 70000000" />
-              <small class="p-error" *ngIf="isInvalid('telefono')">{{ errorText('telefono') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'TUTOR'">
-              <label>NIT</label>
-              <input pInputText formControlName="nit" placeholder="Solo números (7 a 15 dígitos)" />
-              <small class="p-error" *ngIf="isInvalid('nit')">{{ errorText('nit') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'ADOPTANTE'">
-              <label>CI</label>
-              <input pInputText formControlName="ci" placeholder="Ej: 1234567LP" />
-              <small class="p-error" *ngIf="isInvalid('ci')">{{ errorText('ci') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'ADOPTANTE'">
-              <label>Ocupación</label>
-              <input pInputText formControlName="ocupacion" placeholder="Ej: Estudiante / Empleado" />
-              <small class="p-error" *ngIf="isInvalid('ocupacion')">{{ errorText('ocupacion') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'ADOPTANTE'">
-              <label>Dirección</label>
-              <input pInputText formControlName="direccion" placeholder="Zona, calle, #, referencia" />
-              <small class="p-error" *ngIf="isInvalid('direccion')">{{ errorText('direccion') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'ADOPTANTE'">
-              <label>Edad</label>
-              <input pInputText type="number" formControlName="edad" placeholder="18+" />
-              <small class="p-error" *ngIf="isInvalid('edad')">{{ errorText('edad') }}</small>
-            </div>
-
-            <div class="field" *ngIf="rol === 'ADOPTANTE'">
-              <label>Sexo</label>
-              <div class="role-row" style="justify-content:flex-start;">
-                <div class="role-pill" (click)="form.patchValue({sexo:'M'})">
-                  <p-radioButton name="sexo" value="M" formControlName="sexo" inputId="sexoM"></p-radioButton>
-                  <label for="sexoM">Masculino</label>
                 </div>
-                <div class="role-pill" (click)="form.patchValue({sexo:'F'})">
-                  <p-radioButton name="sexo" value="F" formControlName="sexo" inputId="sexoF"></p-radioButton>
-                  <label for="sexoF">Femenino</label>
+
+                <!-- CONTRASEÑA -->
+
+                <div class="field">
+
+                  <label for="regPassword">
+                    Contraseña *
+                  </label>
+
+                  <input
+                    id="regPassword"
+                    pInputText
+                    type="password"
+                    formControlName="password"
+                    minlength="10"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="Ingresa tu contraseña"
+                  />
+
+                  <small class="hint">
+                    De 10 a 128 caracteres. Evita contraseñas
+                    comunes o datos personales.
+                  </small>
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('password')"
+                  >
+                    {{ errorText('password') }}
+                  </small>
+
                 </div>
-              </div>
-              <small class="p-error" *ngIf="isInvalid('sexo')">{{ errorText('sexo') }}</small>
-            </div>
-          </div>
 
-          <div class="field" *ngIf="rol === 'ADOPTANTE'">
-            <div style="display:flex; align-items:center; gap:.6rem; margin-top:.6rem;">
-              <p-checkbox formControlName="tiene_patio" binary="true" inputId="patio"></p-checkbox>
-              <label for="patio" style="font-weight:700;">¿Tiene patio?</label>
-            </div>
-          </div>
-        </div>
+                <!-- CONFIRMAR CONTRASEÑA -->
 
-        <!-- PASO 2 (Documentos) -->
-        <div class="section" *ngIf="step === 2">
-          <h4>3) Documentos</h4>
-          <div class="hint">Formatos: JPG/PNG/WEBP y PDF (máx 5MB).</div>
+                <div class="field">
 
-          <div class="doc-grid">
-            <!-- FOTO PERFIL -->
-            <div class="doc-card">
-              <div class="doc-head">
-                <div>
-                  <p class="doc-title">Foto de perfil</p>
-                  <div class="doc-sub">Obligatorio</div>
+                  <label for="regConfirm">
+                    Confirmar contraseña *
+                  </label>
+
+                  <input
+                    id="regConfirm"
+                    pInputText
+                    type="password"
+                    formControlName="confirmPassword"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="Repite tu contraseña"
+                  />
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('confirmPassword')"
+                  >
+                    {{ errorText('confirmPassword') }}
+                  </small>
+
+                  <small
+                    class="p-error"
+                    *ngIf="errorConfirmacion"
+                  >
+                    Las contraseñas no coinciden.
+                  </small>
+
                 </div>
+
               </div>
 
-              <div class="doc-body">
-                <div class="thumb">
-                  <img *ngIf="fotoPerfilPreview" [src]="fotoPerfilPreview" alt="preview" />
-                  <span *ngIf="!fotoPerfilPreview">IMG</span>
+            </section>
+
+            <!-- PASO 2: PERFIL -->
+
+            <section *ngIf="step === 1" class="section">
+
+              <h4>2. Perfil</h4>
+
+              <div class="grid-2">
+
+                <!-- NOMBRES -->
+
+                <div class="field">
+
+                  <label for="regNombre">
+                    Nombres *
+                  </label>
+
+                  <input
+                    id="regNombre"
+                    pInputText
+                    formControlName="nombres"
+                    maxlength="100"
+                    autocomplete="given-name"
+                    placeholder="Ingresa tus nombres"
+                  />
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('nombres')"
+                  >
+                    {{ errorText('nombres') }}
+                  </small>
+
                 </div>
-                <div class="doc-meta">
-                  <div class="doc-name">{{ fotoPerfilName || 'Sin archivo seleccionado' }}</div>
-                  <small class="p-error" *ngIf="showFotoPerfilError">Sube tu foto de perfil.</small>
+
+                <!-- APELLIDOS -->
+
+                <div class="field">
+
+                  <label for="regApellido">
+                    Apellidos *
+                  </label>
+
+                  <input
+                    id="regApellido"
+                    pInputText
+                    formControlName="apellidos"
+                    maxlength="100"
+                    autocomplete="family-name"
+                    placeholder="Ingresa tus apellidos"
+                  />
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('apellidos')"
+                  >
+                    {{ errorText('apellidos') }}
+                  </small>
+
                 </div>
+
+                <!-- TELÉFONO -->
+
+                <div class="field">
+
+                  <label for="regTelefono">
+                    Teléfono *
+                  </label>
+
+                  <input
+                    id="regTelefono"
+                    pInputText
+                    type="tel"
+                    formControlName="telefono"
+                    maxlength="20"
+                    autocomplete="tel"
+                    placeholder="Número de teléfono"
+                  />
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('telefono')"
+                  >
+                    {{ errorText('telefono') }}
+                  </small>
+
+                </div>
+
+                <!-- DATOS DEL TUTOR -->
+
+                <div class="field" *ngIf="rol === 'TUTOR'">
+
+                  <label for="regNit">
+                    NIT (opcional)
+                  </label>
+
+                  <input
+                    id="regNit"
+                    pInputText
+                    formControlName="nit"
+                    maxlength="200"
+                    placeholder="Número de NIT"
+                  />
+
+                  <small
+                    class="p-error"
+                    *ngIf="isInvalid('nit')"
+                  >
+                    {{ errorText('nit') }}
+                  </small>
+
+                </div>
+
+                <!-- DATOS OBLIGATORIOS DEL ADOPTANTE -->
+
+                <ng-container *ngIf="rol === 'ADOPTANTE'">
+
+                  <!-- CARNET DE IDENTIDAD -->
+
+                  <div class="field">
+
+                    <label for="regCi">
+                      Carnet de identidad *
+                    </label>
+
+                    <input
+                      id="regCi"
+                      pInputText
+                      formControlName="ci"
+                      maxlength="20"
+                      placeholder="Número de carnet"
+                    />
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('ci')"
+                    >
+                      {{ errorText('ci') }}
+                    </small>
+
+                  </div>
+
+                  <!-- OCUPACIÓN -->
+
+                  <div class="field">
+
+                    <label for="regOcupacion">
+                      Ocupación *
+                    </label>
+
+                    <input
+                      id="regOcupacion"
+                      pInputText
+                      formControlName="ocupacion"
+                      maxlength="100"
+                      placeholder="Profesión u ocupación"
+                    />
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('ocupacion')"
+                    >
+                      {{ errorText('ocupacion') }}
+                    </small>
+
+                  </div>
+
+                  <!-- DIRECCIÓN -->
+
+                  <div class="field">
+
+                    <label for="regDireccion">
+                      Dirección del domicilio *
+                    </label>
+
+                    <input
+                      id="regDireccion"
+                      pInputText
+                      formControlName="direccion"
+                      maxlength="255"
+                      autocomplete="street-address"
+                      placeholder="Dirección completa"
+                    />
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('direccion')"
+                    >
+                      {{ errorText('direccion') }}
+                    </small>
+
+                  </div>
+
+                  <!-- FECHA DE NACIMIENTO -->
+
+                  <div class="field">
+
+                    <label for="regNacimiento">
+                      Fecha de nacimiento *
+                    </label>
+
+                    <input
+                      id="regNacimiento"
+                      pInputText
+                      type="date"
+                      formControlName="fecha_nacimiento"
+                      [max]="maxFecha"
+                      autocomplete="bday"
+                    />
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('fecha_nacimiento')"
+                    >
+                      {{ errorText('fecha_nacimiento') }}
+                    </small>
+
+                  </div>
+
+                  <!-- SEXO -->
+
+                  <div class="field">
+
+                    <label for="regSexo">
+                      Sexo *
+                    </label>
+
+                    <select
+                      id="regSexo"
+                      class="p-inputtext"
+                      formControlName="sexo"
+                    >
+
+                      <option value="" disabled>
+                        Seleccione una opción
+                      </option>
+
+                      <option value="M">
+                        Masculino
+                      </option>
+
+                      <option value="F">
+                        Femenino
+                      </option>
+
+                      <option value="O">
+                        Otro
+                      </option>
+
+                    </select>
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('sexo')"
+                    >
+                      {{ errorText('sexo') }}
+                    </small>
+
+                  </div>
+
+                  <!-- DISPONIBILIDAD DE PATIO -->
+
+                  <div class="field">
+
+                    <label for="regPatio">
+                      ¿Tiene patio? *
+                    </label>
+
+                    <select
+                      id="regPatio"
+                      class="p-inputtext"
+                      formControlName="tiene_patio"
+                    >
+
+                      <option value="" disabled>
+                        Seleccione una opción
+                      </option>
+
+                      <option value="true">Sí</option>
+                      <option value="false">No</option>
+
+                    </select>
+
+                    <small
+                      class="p-error"
+                      *ngIf="isInvalid('tiene_patio')"
+                    >
+                      {{ errorText('tiene_patio') }}
+                    </small>
+
+                  </div>
+
+                </ng-container>
+
               </div>
+
+            </section>
+
+            <!-- PASO 3: DOCUMENTOS -->
+
+            <section *ngIf="step === 2" class="section">
+
+              <h4>3. Documentos</h4>
+
+              <p class="hint">
+                Todos los documentos solicitados son obligatorios.
+              </p>
+
+              <p class="hint">
+                Formatos permitidos: JPG, PNG o WebP.
+                Los documentos también admiten PDF.
+                Máximo 5 MB por archivo.
+              </p>
+
+              <div class="doc-grid">
+
+                <div
+                  class="doc-card"
+                  *ngFor="let doc of documentos"
+                >
+
+                  <p class="doc-title">
+                    {{ doc.titulo }} *
+                  </p>
+
+                  <small>Obligatorio</small>
+
+                  <div class="doc-body">
+
+                    <!-- VISTA PREVIA -->
+
+                    <div class="thumb">
+
+                      <img
+                        *ngIf="
+                          doc.clave === 'foto_perfil_file'
+                          && fotoPreview;
+                          else icono
+                        "
+                        [src]="fotoPreview"
+                        alt="Vista previa de la foto de perfil"
+                      />
+
+                      <ng-template #icono>
+
+                        <i
+                          class="pi"
+                          [class.pi-image]="doc.soloImagen"
+                          [class.pi-file]="!doc.soloImagen"
+                          aria-hidden="true"
+                        ></i>
+
+                      </ng-template>
+
+                    </div>
+
+                    <!-- INFORMACIÓN DEL ARCHIVO -->
+
+                    <div class="doc-meta">
+
+                      {{
+                        archivos[doc.clave]?.name ||
+                        'Sin archivo seleccionado'
+                      }}
+
+                      <div
+                        *ngIf="archivos[doc.clave]"
+                        style="margin-top:.35rem;"
+                      >
+                        <i
+                          class="pi pi-check-circle"
+                          aria-hidden="true"
+                        ></i>
+
+                        <small>Archivo seleccionado</small>
+                      </div>
+
+                      <small
+                        class="p-error"
+                        *ngIf="archivoError[doc.clave]"
+                      >
+                        {{ archivoError[doc.clave] }}
+                      </small>
+
+                    </div>
+
+                  </div>
+
+                  <!-- ACCIONES DEL ARCHIVO -->
+
+                  <div class="actions">
+
+                    <input
+                      #archivoInput
+                      type="file"
+                      hidden
+                      [accept]="formatos(doc)"
+                      (change)="onArchivo(doc, $event)"
+                    />
+
+                    <button
+                      pButton
+                      type="button"
+                      label="Elegir"
+                      icon="pi pi-upload"
+                      (click)="archivoInput.click()"
+                      [disabled]="loading"
+                      [attr.aria-label]="'Elegir ' + doc.titulo"
+                    ></button>
+
+                    <button
+                      pButton
+                      type="button"
+                      label="Quitar"
+                      icon="pi pi-times"
+                      severity="secondary"
+                      (click)="quitarArchivo(doc.clave)"
+                      [disabled]="loading || !archivos[doc.clave]"
+                      [attr.aria-label]="'Quitar ' + doc.titulo"
+                    ></button>
+
+                  </div>
+
+                </div>
+
+              </div>
+
+            </section>
+
+            <!-- MENSAJE DE REGISTRO FALLIDO -->
+
+            <div
+              *ngIf="errorRegistro"
+              class="status-error"
+              role="alert"
+            >
+
+              <div
+                style="
+                  display:flex;
+                  align-items:center;
+                  gap:.5rem;
+                  font-weight:700;
+                "
+              >
+
+                <i
+                  class="pi pi-exclamation-circle"
+                  aria-hidden="true"
+                ></i>
+
+                No se pudo completar el registro
+
+              </div>
+
+              <p style="margin:.5rem 0 0;">
+                {{ errorRegistro }}
+              </p>
+
+            </div>
+
+            <!-- INDICADOR DE PROCESAMIENTO -->
+
+            <div
+              *ngIf="loading"
+              role="status"
+              style="
+                text-align:center;
+                color:#ffffff;
+                padding:1rem;
+              "
+            >
+
+              <i
+                class="pi pi-spin pi-spinner"
+                style="font-size:1.5rem;"
+                aria-hidden="true"
+              ></i>
+
+              <p>
+                Estamos creando tu cuenta y guardando
+                tus documentos de forma segura.
+              </p>
+
+              <small>
+                No cierres ni recargues esta página.
+              </small>
+
+            </div>
+
+            <!-- BOTONES DE NAVEGACIÓN -->
+
+            <div class="wizard-actions">
+
+              <button
+                pButton
+                type="button"
+                label="Volver al inicio de sesión"
+                icon="pi pi-sign-in"
+                severity="secondary"
+                (click)="goToLogin()"
+                [disabled]="loading"
+              ></button>
 
               <div class="actions">
-                <input #fotoPerfilInput type="file" accept="image/*" (change)="onFotoPerfilSelected($event)" hidden />
-                <button pButton type="button" label="Elegir" (click)="fotoPerfilInput.click()"></button>
-                <button pButton type="button" label="Quitar" severity="secondary" (click)="clearFotoPerfil(fotoPerfilInput)"></button>
+
+                <button
+                  *ngIf="step > 0"
+                  pButton
+                  type="button"
+                  label="Atrás"
+                  icon="pi pi-arrow-left"
+                  severity="secondary"
+                  (click)="prevStep()"
+                  [disabled]="loading"
+                ></button>
+
+                <button
+                  *ngIf="step < 2"
+                  pButton
+                  type="button"
+                  label="Siguiente"
+                  icon="pi pi-arrow-right"
+                  iconPos="right"
+                  (click)="nextStep()"
+                  [disabled]="loading"
+                ></button>
+
+                <button
+                  *ngIf="step === 2"
+                  pButton
+                  type="submit"
+                  [label]="loading ? 'Registrando...' : 'Crear cuenta'"
+                  icon="pi pi-check"
+                  [loading]="loading"
+                  [disabled]="loading"
+                ></button>
+
               </div>
+
             </div>
 
-            <!-- ADOPTANTE: docs -->
-            <ng-container *ngIf="rol === 'ADOPTANTE'">
-              <!-- Recibo -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">Recibo de luz</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
+          </fieldset>
 
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="reciboLuzPreview" [src]="reciboLuzPreview" alt="preview" />
-                    <span *ngIf="!reciboLuzPreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ reciboLuzName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showReciboLuzError">Sube el recibo de luz.</small>
-                  </div>
-                </div>
+        </form>
 
-                <div class="actions">
-                  <input #reciboInput type="file" accept="image/*,application/pdf" (change)="onReciboLuzSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="reciboInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearRecibo(reciboInput)"></button>
-                </div>
-              </div>
+      </ng-template>
 
-              <!-- CI -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">CI (foto o PDF)</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
-
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="ciDocPreview" [src]="ciDocPreview" alt="preview" />
-                    <span *ngIf="!ciDocPreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ ciDocName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showCiDocError">Sube tu CI.</small>
-                  </div>
-                </div>
-
-                <div class="actions">
-                  <input #ciInput type="file" accept="image/*,application/pdf" (change)="onCiDocSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="ciInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearCiDoc(ciInput)"></button>
-                </div>
-              </div>
-
-              <!-- Garante -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">Garante</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
-
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="garantePreview" [src]="garantePreview" alt="preview" />
-                    <span *ngIf="!garantePreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ garanteName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showGaranteError">Sube el documento de garante.</small>
-                  </div>
-                </div>
-
-                <div class="actions">
-                  <input #garanteInput type="file" accept="image/*,application/pdf" (change)="onGaranteSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="garanteInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearGarante(garanteInput)"></button>
-                </div>
-              </div>
-
-              <!-- Fachada -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">Fachada</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
-
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="fachadaPreview" [src]="fachadaPreview" alt="preview" />
-                    <span *ngIf="!fachadaPreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ fachadaName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showFachadaError">Sube la foto/documento de fachada.</small>
-                  </div>
-                </div>
-
-                <div class="actions">
-                  <input #fachadaInput type="file" accept="image/*,application/pdf" (change)="onFachadaSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="fachadaInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearFachada(fachadaInput)"></button>
-                </div>
-              </div>
-
-              <!-- Domicilio -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">Domicilio</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
-
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="domicilioPreview" [src]="domicilioPreview" alt="preview" />
-                    <span *ngIf="!domicilioPreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ domicilioName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showDomicilioError">Sube tu documento de domicilio.</small>
-                  </div>
-                </div>
-
-                <div class="actions">
-                  <input #domInput type="file" accept="image/*,application/pdf" (change)="onDomicilioSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="domInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearDomicilio(domInput)"></button>
-                </div>
-              </div>
-
-              <!-- Croquis -->
-              <div class="doc-card">
-                <div class="doc-head">
-                  <div>
-                    <p class="doc-title">Croquis</p>
-                    <div class="doc-sub">Obligatorio</div>
-                  </div>
-                </div>
-
-                <div class="doc-body">
-                  <div class="thumb">
-                    <img *ngIf="croquisPreview" [src]="croquisPreview" alt="preview" />
-                    <span *ngIf="!croquisPreview">PDF/IMG</span>
-                  </div>
-                  <div class="doc-meta">
-                    <div class="doc-name">{{ croquisName || 'Sin archivo seleccionado' }}</div>
-                    <small class="p-error" *ngIf="showCroquisError">Sube el croquis.</small>
-                  </div>
-                </div>
-
-                <div class="actions">
-                  <input #croquisInput type="file" accept="image/*,application/pdf" (change)="onCroquisSelected($event)" hidden />
-                  <button pButton type="button" label="Elegir" (click)="croquisInput.click()"></button>
-                  <button pButton type="button" label="Quitar" severity="secondary" (click)="clearCroquis(croquisInput)"></button>
-                </div>
-              </div>
-            </ng-container>
-          </div>
-        </div>
-
-        <!-- ACTIONS -->
-        <div class="wizard-actions" *ngIf="step < 2">
-          <button pButton type="button" label="Volver al Login" severity="secondary" (click)="goToLogin()"></button>
-          <div style="display:flex; gap:.6rem; flex-wrap:wrap;">
-            <button pButton type="button" label="Atrás" severity="secondary" (click)="prevStep()" [disabled]="step === 0"></button>
-            <button pButton type="button" label="Siguiente" (click)="nextStep()"></button>
-          </div>
-        </div>
-
-        <div class="wizard-actions" *ngIf="step === 2">
-          <button pButton type="button" label="Atrás" severity="secondary" (click)="prevStep()"></button>
-          <div style="display:flex; gap:.6rem; flex-wrap:wrap;">
-            <button pButton type="button" label="Ir al Login" severity="secondary" (click)="goToLogin()"></button>
-
-            <!-- ✅ submit real -->
-            <button pButton type="submit" label="Crear cuenta" [loading]="loading"></button>
-          </div>
-        </div>
-      </form>
-      <!-- ✅ FIN formGroup -->
     </div>
+
   </div>
 </div>

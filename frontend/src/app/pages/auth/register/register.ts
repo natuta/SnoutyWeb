@@ -1,651 +1,266 @@
-import { Component } from '@angular/core';
+import { Component, DestroyRef, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import {
-  AbstractControl,
-  FormBuilder,
-  FormGroup,
-  ReactiveFormsModule,
-  ValidationErrors,
-  Validators,
-} from '@angular/forms';
-import { HttpClient, HttpClientModule } from '@angular/common/http';
-import { Router, RouterModule } from '@angular/router';
+import { AbstractControl, FormBuilder, ReactiveFormsModule, ValidationErrors, Validators } from '@angular/forms';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { Router } from '@angular/router';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { finalize } from 'rxjs';
-
-// PrimeNG
 import { InputTextModule } from 'primeng/inputtext';
 import { ButtonModule } from 'primeng/button';
-import { CheckboxModule } from 'primeng/checkbox';
-import { RadioButtonModule } from 'primeng/radiobutton';
 import { ToastModule } from 'primeng/toast';
-import { MessageService } from 'primeng/api';
 import { StepsModule } from 'primeng/steps';
+import { MessageService } from 'primeng/api';
+import { environment } from '../../../../environments/environment';
 
-const API_URL = 'https://snoutyweb.onrender.com/api';
-type RolRegistro = 'TUTOR' | 'ADOPTANTE' | '';
-type Sexo = '' | 'M' | 'F';
-
-type FileRule = {
-  maxBytes: number;
-  acceptMime: string[];
-  label: string;
-};
+type RolRegistro = 'TUTOR' | 'ADOPTANTE';
+type SexoRegistro = '' | 'M' | 'F' | 'O';
+type ArchivoClave = 'foto_perfil_file' | 'recibo_luz_file' | 'ci_file' | 'domicilio_file' | 'croquis_file';
+type Documento = { clave: ArchivoClave; titulo: string; requerido: boolean; soloImagen: boolean };
+const IMAGENES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_BYTES = 5 * 1024 * 1024;
+const DOCUMENTOS: readonly Documento[] = [
+  { clave: 'foto_perfil_file', titulo: 'Foto de perfil', requerido: true, soloImagen: true },
+  { clave: 'recibo_luz_file', titulo: 'Recibo de luz', requerido: true, soloImagen: false },
+  { clave: 'ci_file', titulo: 'Documento de identidad', requerido: true, soloImagen: false },
+  { clave: 'domicilio_file', titulo: 'Fotografía del domicilio', requerido: true, soloImagen: false },
+  { clave: 'croquis_file', titulo: 'Croquis del domicilio', requerido: true, soloImagen: false }
+];
+function hoyBolivia(): string {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/La_Paz', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+function fechaNacimientoValida(control: AbstractControl): ValidationErrors | null {
+  const value: unknown = control.value;
+  if (value === '') return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0001-01-01' || value > hoyBolivia()) return { fecha: true };
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? null : { fecha: true };
+}
+function contrasenasCoinciden(control: AbstractControl): ValidationErrors | null {
+  return control.get('password')?.value === control.get('confirmPassword')?.value ? null : { contrasenas: true };
+}
 
 @Component({
   selector: 'app-register',
   standalone: true,
-  imports: [
-    CommonModule,
-    RouterModule,
-    ReactiveFormsModule,
-    HttpClientModule,
-
-    InputTextModule,
-    ButtonModule,
-    CheckboxModule,
-    RadioButtonModule,
-    ToastModule,
-    StepsModule,
-  ],
+  imports: [CommonModule, ReactiveFormsModule, InputTextModule, ButtonModule, ToastModule, StepsModule],
   templateUrl: './register.html',
   providers: [MessageService],
-  styles: [
-    `
-    .auth-bg{
-      min-height: 100vh;
-      background-image: url('https://images.unsplash.com/photo-1450778869180-41d0601e046e?fm=jpg&q=60&w=3000&ixlib=rb-4.1.0&ixid=M3wxMjA3fDB8MHxzZWFyY2h8M3x8cGVycm9zJTIweSUyMGdhdG9zfGVufDB8fDB8fHww');
-      background-size: cover;
-      background-position: center;
-      display:flex;
-      align-items:center;
-      justify-content:center;
-      padding: 2rem 1rem;
-      position: relative;
-    }
-    .auth-bg::before{
-      content:'';
-      position:absolute;
-      inset:0;
-      background: rgba(0,0,0,.35);
-      backdrop-filter: blur(2px);
-    }
-    .auth-card{
-      position:relative;
-      width: min(980px, 100%);
-      border-radius: 18px;
-      background: rgba(255,255,255,.20);
-      border: 1px solid rgba(255,255,255,.20);
-      backdrop-filter: blur(10px);
-      box-shadow: 0 18px 50px rgba(0,0,0,.35);
-      overflow:hidden;
-    }
-    .auth-card__header{
-      padding: 1.25rem 1.25rem .75rem;
-      text-align:center;
-      color:#fff;
-    }
-    .auth-card__title{ margin:0; font-size: 2rem; font-weight: 800; }
-    .auth-card__subtitle{ margin:.35rem 0 0; opacity:.9; }
-
-    .auth-card__body{ padding: 1rem 1.25rem 1.25rem; }
-
-    .section{
-      background: rgba(255,255,255,.18);
-      border: 1px solid rgba(255,255,255,.22);
-      border-radius: 14px;
-      padding: 1rem;
-      margin-top: 1rem;
-      color:#fff;
-    }
-    .section h4{ margin:0 0 .75rem; font-weight:800; }
-
-    .grid-2{
-      display:grid;
-      grid-template-columns: 1fr 1fr;
-      gap: .85rem;
-    }
-    @media (max-width: 860px){
-      .grid-2{ grid-template-columns: 1fr; }
-    }
-
-    .field label{ display:block; font-weight: 700; margin-bottom: .35rem; }
-    .p-inputtext{ width:100%; background: rgba(255,255,255,.92) !important; }
-    .hint{ font-size: .82rem; opacity:.9; margin-top:.25rem; }
-    .p-error{ color: #ffd0d0; font-weight: 600; display:block; margin-top: .35rem; }
-
-    .role-row{
-      display:flex;
-      gap: 1rem;
-      justify-content:center;
-      flex-wrap:wrap;
-      margin-top: .5rem;
-    }
-    .role-pill{
-      display:flex;
-      align-items:center;
-      gap:.55rem;
-      background: rgba(255,255,255,.18);
-      border: 1px solid rgba(255,255,255,.22);
-      padding: .55rem .85rem;
-      border-radius: 999px;
-      cursor:pointer;
-      user-select:none;
-    }
-    .role-pill.active{
-      outline: 2px solid rgba(255,255,255,.75);
-      box-shadow: 0 10px 24px rgba(0,0,0,.18);
-    }
-
-    .doc-grid{
-      display:grid;
-      grid-template-columns: 1fr 1fr;
-      gap: .85rem;
-      margin-top: .75rem;
-    }
-    @media (max-width: 860px){
-      .doc-grid{ grid-template-columns: 1fr; }
-    }
-    .doc-card{
-      background: rgba(255,255,255,.16);
-      border: 1px solid rgba(255,255,255,.22);
-      border-radius: 14px;
-      padding: .85rem;
-      display:flex;
-      flex-direction:column;
-      gap: .65rem;
-    }
-    .doc-head{ display:flex; justify-content:space-between; align-items:center; gap: .75rem; }
-    .doc-title{ font-weight: 800; margin:0; line-height:1.1; }
-    .doc-sub{ opacity:.9; font-size:.85rem; }
-    .doc-body{ display:flex; gap:.75rem; align-items:center; }
-    .thumb{
-      width: 74px; height: 74px; border-radius: 12px;
-      border: 1px dashed rgba(255,255,255,.55);
-      display:flex; align-items:center; justify-content:center;
-      overflow:hidden; flex: 0 0 auto; background: rgba(0,0,0,.08);
-    }
-    .thumb img{ width:100%; height:100%; object-fit:cover; }
-    .doc-meta{ flex:1; min-width:0; }
-    .doc-name{ font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .actions{ display:flex; gap:.5rem; justify-content:flex-end; flex-wrap:wrap; }
-
-    .wizard-actions{
-      display:flex; gap:.75rem; justify-content:space-between;
-      margin-top: 1rem; flex-wrap:wrap;
-    }
-    `
-  ],
+  styles: [`
+    .auth-bg { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:2rem 1rem; background:linear-gradient(140deg,#123c3b,#245b69 55%,#172c45); }
+    .auth-card { width:min(980px,100%); border-radius:18px; background:rgba(255,255,255,.14); border:1px solid rgba(255,255,255,.22); box-shadow:0 18px 50px rgba(0,0,0,.28); overflow:hidden; }
+    .auth-card__header { padding:1.25rem 1.25rem .75rem; text-align:center; color:#fff; }
+    .auth-card__title { margin:0; font-size:2rem; font-weight:800; }
+    .auth-card__subtitle { margin:.35rem 0 0; opacity:.9; }
+    .auth-card__body { padding:1rem 1.25rem 1.25rem; }
+    fieldset { border:0; padding:0; margin:0; min-width:0; }
+    .section { background:rgba(255,255,255,.13); border:1px solid rgba(255,255,255,.22); border-radius:14px; padding:1rem; margin-top:1rem; color:#fff; }
+    .section h4 { margin:0 0 .75rem; font-weight:800; }
+    .grid-2,.doc-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; }
+    .doc-grid { margin-top:.75rem; }
+    .field { margin-bottom:.6rem; min-width:0; }
+    .field label { display:block; font-weight:700; margin-bottom:.35rem; }
+    .p-inputtext { width:100%; }
+    .hint { font-size:.85rem; opacity:.95; margin:.35rem 0; }
+    .p-error { color:#ffd0d0; font-weight:600; display:block; margin-top:.35rem; }
+    .role-row { display:flex; gap:.6rem; flex-wrap:wrap; margin:.5rem 0; }
+    .role-pill { display:flex!important; align-items:center; gap:.5rem; background:rgba(255,255,255,.14); border:1px solid rgba(255,255,255,.22); padding:.55rem .85rem; border-radius:999px; cursor:pointer; }
+    .role-pill.active { outline:2px solid #fff; }
+    .doc-card { border:1px solid rgba(255,255,255,.22); border-radius:14px; padding:.85rem; background:rgba(255,255,255,.12); }
+    .doc-title { font-weight:800; margin:0 0 .35rem; }
+    .doc-body { display:flex; gap:.75rem; align-items:center; margin:.6rem 0; }
+    .thumb { width:64px; height:64px; border-radius:12px; display:flex; align-items:center; justify-content:center; overflow:hidden; flex-shrink:0; border:1px dashed rgba(255,255,255,.5); }
+    .thumb img { width:100%; height:100%; object-fit:cover; }
+    .doc-meta { min-width:0; overflow-wrap:anywhere; }
+    .actions,.wizard-actions { display:flex; gap:.5rem; flex-wrap:wrap; justify-content:flex-end; }
+    .wizard-actions { justify-content:space-between; margin-top:1rem; }
+    .status-error { color:#fff; background:#7f1d1d; padding:.8rem; border-radius:10px; margin-top:1rem; }
+    .status-success { color:#fff; background:#14532d; padding:1rem; border-radius:10px; margin-top:1rem; }
+    @media(max-width:760px) { .grid-2,.doc-grid { grid-template-columns:1fr; } .auth-card__body { padding:.8rem; } }
+  `]
 })
 export class RegisterComponent {
-  form: FormGroup;
-  loading = false;
-
+  private readonly fb = inject(FormBuilder);
+  private readonly http = inject(HttpClient);
+  private readonly router = inject(Router);
+  private readonly msg = inject(MessageService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly endpoint = `${environment.apiUrl.replace(/\/+$/, '')}/registro/`;
+  readonly steps = [{ label: 'Cuenta' }, { label: 'Perfil' }, { label: 'Documentos' }];
+  readonly form = this.fb.nonNullable.group({
+    rol: this.fb.nonNullable.control<RolRegistro | ''>('', [Validators.required, Validators.pattern(/^(TUTOR|ADOPTANTE)$/)]),
+    email: ['', [Validators.required, Validators.email, Validators.maxLength(254)]],
+    password: ['', [Validators.required, Validators.minLength(10), Validators.maxLength(128)]],
+    confirmPassword: ['', Validators.required],
+    nombres: ['', [Validators.required, Validators.maxLength(100), Validators.pattern(/\S/)]],
+    apellidos: ['', [Validators.required, Validators.maxLength(100), Validators.pattern(/\S/)]],
+    telefono: ['', [Validators.required, Validators.maxLength(20), Validators.pattern(/\S/)]],
+    nit: ['', Validators.maxLength(200)],
+    ci: ['', [Validators.required, Validators.maxLength(20), Validators.pattern(/\S/)]],
+    tiene_patio: this.fb.nonNullable.control<'' | 'true' | 'false'>('', [Validators.required, Validators.pattern(/^(true|false)$/)]),
+    ocupacion: ['', [Validators.required, Validators.maxLength(100), Validators.pattern(/\S/)]],
+    direccion: ['', [Validators.required, Validators.maxLength(255), Validators.pattern(/\S/)]],
+    fecha_nacimiento: ['', [Validators.required, fechaNacimientoValida]],
+    sexo: this.fb.nonNullable.control<SexoRegistro>('', [Validators.required, Validators.pattern(/^(M|F|O)$/)])
+  }, { validators: contrasenasCoinciden });
+  private readonly adoptanteCampos = ['ci','tiene_patio','ocupacion','direccion','fecha_nacimiento','sexo'] as const;
+  readonly archivos: Record<ArchivoClave, File | null> = { foto_perfil_file: null, recibo_luz_file: null, ci_file: null, domicilio_file: null, croquis_file: null };
+  readonly archivoError: Partial<Record<ArchivoClave, string>> = {};
+  fotoPreview: string | null = null;
   step = 0;
-  steps = [{ label: 'Cuenta' }, { label: 'Perfil' }, { label: 'Documentos' }];
+  loading = false;
+  registered = false;
+  errorRegistro = '';
 
-  rol: RolRegistro = '';
-  showRolError = false;
-
-  // archivos
-  fotoPerfilFile: File | null = null;
-  reciboLuzFile: File | null = null;
-  ciDocFile: File | null = null;
-  garanteFile: File | null = null;
-  fachadaFile: File | null = null;
-  domicilioFile: File | null = null;
-  croquisFile: File | null = null;
-
-  // ui
-  fotoPerfilName = ''; fotoPerfilPreview: string | null = null;
-  reciboLuzName = ''; reciboLuzPreview: string | null = null;
-  ciDocName = ''; ciDocPreview: string | null = null;
-  garanteName = ''; garantePreview: string | null = null;
-  fachadaName = ''; fachadaPreview: string | null = null;
-  domicilioName = ''; domicilioPreview: string | null = null;
-  croquisName = ''; croquisPreview: string | null = null;
-
-  // flags
-  showFotoPerfilError = false;
-  showReciboLuzError = false;
-  showCiDocError = false;
-  showGaranteError = false;
-  showFachadaError = false;
-  showDomicilioError = false;
-  showCroquisError = false;
-
-  private FILE_MAX = 5 * 1024 * 1024; // 5MB
-  private RULE_IMG: FileRule = {
-    maxBytes: this.FILE_MAX,
-    acceptMime: ['image/jpeg', 'image/png', 'image/webp'],
-    label: 'Imagen (JPG/PNG/WEBP)',
-  };
-  private RULE_DOC: FileRule = {
-    maxBytes: this.FILE_MAX,
-    acceptMime: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
-    label: 'Documento (PDF o Imagen)',
-  };
-
-  constructor(
-    private fb: FormBuilder,
-    private http: HttpClient,
-    private router: Router,
-    private messageService: MessageService,
-  ) {
-    this.form = this.fb.group({
-      rol: ['' as RolRegistro, [Validators.required]],
-
-      email: ['', [Validators.required, Validators.email, Validators.maxLength(150)]],
-      password: ['', [Validators.required, Validators.minLength(8), this.strongPasswordValidator]],
-      nombres: ['', [Validators.required, Validators.minLength(2), Validators.maxLength(120), this.namesValidator]],
-      apellidos: ['', [Validators.required, Validators.minLength(2), Validators.maxLength(120), this.namesValidator]],
-      telefono: ['', [Validators.required, Validators.maxLength(20), this.phoneValidator]],
-
-      nit: [''],
-
-      ci: [''],
-      tiene_patio: [false],
-      ocupacion: [''],
-      direccion: [''],
-      edad: [null],
-      sexo: ['' as Sexo],
-    });
+  constructor() {
+    this.actualizarRol('');
+    this.form.controls.rol.valueChanges.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(rol => this.actualizarRol(rol));
+    this.destroyRef.onDestroy(() => this.limpiarArchivos());
   }
-
-  get f() { return this.form.controls; }
-
-  // ===== validators
-  private strongPasswordValidator(control: AbstractControl): ValidationErrors | null {
-    const v = String(control.value || '');
-    return /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/.test(v) ? null : { weakPassword: true };
-  }
-  private namesValidator(control: AbstractControl): ValidationErrors | null {
-    const v = String(control.value || '').trim();
-    return /^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ' -]+$/.test(v) ? null : { invalidName: true };
-  }
-  private phoneValidator(control: AbstractControl): ValidationErrors | null {
-    const v = String(control.value || '').trim();
-    const digits = v.replace(/\D/g, '');
-    if (digits.length < 7 || digits.length > 15) return { invalidPhone: true };
-    return /^[+\d][\d\s-]+$/.test(v) ? null : { invalidPhone: true };
-  }
-  private nitValidator(control: AbstractControl): ValidationErrors | null {
-    const v = String(control.value || '').trim();
-    return /^\d{7,15}$/.test(v) ? null : { invalidNit: true };
-  }
-  private ciValidator(control: AbstractControl): ValidationErrors | null {
-    const v = String(control.value || '').trim();
-    return /^[0-9]{5,12}[A-Za-z0-9]{0,4}$/.test(v) ? null : { invalidCi: true };
-  }
-
-  // ===== pretty errors
-  isInvalid(name: string): boolean {
-    const c = this.f[name];
-    return !!c && c.invalid && (c.touched || c.dirty);
-  }
-  errorText(name: string): string {
-    const c = this.f[name];
-    if (!c?.errors) return '';
-    const e = c.errors;
-
-    if (e['required']) return 'Este campo es obligatorio.';
-    if (e['email']) return 'Correo inválido. Ej: usuario@gmail.com';
-    if (e['maxlength']) return `Máximo ${e['maxlength'].requiredLength} caracteres.`;
-    if (e['minlength']) return `Mínimo ${e['minlength'].requiredLength} caracteres.`;
-    if (e['weakPassword']) return 'Usa 8+ caracteres con MAYÚSCULA, minúscula y número.';
-    if (e['invalidName']) return 'Solo letras y espacios (sin símbolos raros).';
-    if (e['invalidPhone']) return 'Teléfono inválido. Ej: +591 70000000';
-    if (e['invalidNit']) return 'NIT inválido (solo números, 7 a 15 dígitos).';
-    if (e['invalidCi']) return 'CI inválido. Ej: 1234567LP';
-    if (e['min']) return `Debe ser mayor o igual a ${e['min'].min}.`;
-    if (e['max']) return `Debe ser menor o igual a ${e['max'].max}.`;
-
-    return 'Valor inválido.';
-  }
-
-  // ===== toast
-  private toastSuccess(detail: string) {
-    this.messageService.add({ severity: 'success', summary: 'Listo ✅', detail, life: 3000 });
-  }
-  private toastError(detail: string) {
-    this.messageService.add({ severity: 'error', summary: 'Ups…', detail, life: 4500 });
-  }
-  private toastWarn(detail: string) {
-    this.messageService.add({ severity: 'warn', summary: 'Atención', detail, life: 4500 });
-  }
-
-  // ===== previews
-  private isImage(file: File | null) { return !!file && file.type.startsWith('image/'); }
-  private setPreview(file: File | null, setter: (v: string | null) => void) {
-    if (!file || !this.isImage(file)) return setter(null);
-    const reader = new FileReader();
-    reader.onload = () => setter(String(reader.result));
-    reader.readAsDataURL(file);
-  }
-
-  // ===== file validation
-  private validateFile(file: File | null, rule: FileRule): boolean {
-    if (!file) return false;
-    if (!rule.acceptMime.includes(file.type)) {
-      this.toastWarn(`Archivo inválido. Se permite: ${rule.label}`);
-      return false;
+  get rol(): RolRegistro | '' { return this.form.controls.rol.value; }
+  get maxFecha(): string { return hoyBolivia(); }
+  get documentos(): readonly Documento[] { return this.rol === 'ADOPTANTE' ? DOCUMENTOS : DOCUMENTOS.filter(d => d.clave === 'foto_perfil_file'); }
+  private actualizarRol(rol: RolRegistro | ''): void {
+    const c = this.form.controls;
+    if (rol === 'TUTOR') c.nit.enable({ emitEvent:false });
+    else { c.nit.reset('', { emitEvent:false }); c.nit.disable({ emitEvent:false }); }
+    for (const campo of this.adoptanteCampos) {
+      const control = c[campo];
+      if (rol === 'ADOPTANTE') control.enable({ emitEvent:false });
+      else control.disable({ emitEvent:false });
     }
-    if (file.size > rule.maxBytes) {
-      const mb = (rule.maxBytes / (1024 * 1024)).toFixed(0);
-      this.toastWarn(`Archivo muy pesado. Máximo permitido: ${mb}MB`);
-      return false;
+    if (rol !== 'ADOPTANTE') {
+      this.form.patchValue({ ci:'', tiene_patio:'', ocupacion:'', direccion:'', fecha_nacimiento:'', sexo:'' }, { emitEvent:false });
+      for (const doc of DOCUMENTOS) if (!doc.soloImagen) this.quitarArchivo(doc.clave);
     }
-    return true;
+    this.errorRegistro = '';
   }
-
-  // ===== role
-  setRol(value: Exclude<RolRegistro, ''>) {
-    this.rol = value;
-    this.form.patchValue({ rol: value });
-    this.showRolError = false;
-
-    this.f['nit'].clearValidators();
-    this.f['ci'].clearValidators();
-    this.f['ocupacion'].clearValidators();
-    this.f['direccion'].clearValidators();
-    this.f['edad'].clearValidators();
-    this.f['sexo'].clearValidators();
-
-    if (value === 'TUTOR') {
-      this.f['nit'].setValidators([Validators.required, this.nitValidator]);
-
-      this.f['ci'].setValue('');
-      this.f['tiene_patio'].setValue(false);
-      this.f['ocupacion'].setValue('');
-      this.f['direccion'].setValue('');
-      this.f['edad'].setValue(null);
-      this.f['sexo'].setValue('');
-
-      this.clearAllAdoptanteFiles();
-    }
-
-    if (value === 'ADOPTANTE') {
-      this.f['ci'].setValidators([Validators.required, this.ciValidator]);
-      this.f['ocupacion'].setValidators([Validators.required, Validators.minLength(2), Validators.maxLength(120)]);
-      this.f['direccion'].setValidators([Validators.required, Validators.minLength(5), Validators.maxLength(220)]);
-      this.f['edad'].setValidators([Validators.required, Validators.min(18), Validators.max(120)]);
-      this.f['sexo'].setValidators([Validators.required]);
-
-      this.f['nit'].setValue('');
-    }
-
-    ['nit', 'ci', 'ocupacion', 'direccion', 'edad', 'sexo'].forEach((k) => {
-      this.f[k].updateValueAndValidity();
-      this.f[k].markAsUntouched();
-    });
+  isInvalid(name: keyof typeof this.form.controls): boolean {
+    const c = this.form.controls[name];
+    return c.invalid && (c.touched || c.dirty);
   }
-
-  // ===== file handlers
-  onFotoPerfilSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_IMG)) { input.value = ''; return; }
-    this.fotoPerfilFile = file;
-    this.fotoPerfilName = file?.name ?? '';
-    this.showFotoPerfilError = false;
-    this.setPreview(file, (v) => (this.fotoPerfilPreview = v));
+  errorText(name: keyof typeof this.form.controls): string {
+    const e = this.form.controls[name].errors;
+    if (e?.['required']) return 'Campo obligatorio.';
+    if (e?.['email']) return 'Introduce un correo válido.';
+    if (e?.['minlength']) return `Mínimo ${e['minlength'].requiredLength} caracteres.`;
+    if (e?.['maxlength']) return `Máximo ${e['maxlength'].requiredLength} caracteres.`;
+    if (e?.['fecha']) return 'La fecha debe ser válida y no puede ser futura.';
+    return 'Revisa este campo.';
   }
-  onReciboLuzSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.reciboLuzFile = file;
-    this.reciboLuzName = file?.name ?? '';
-    this.showReciboLuzError = false;
-    this.setPreview(file, (v) => (this.reciboLuzPreview = v));
+  get errorConfirmacion(): boolean { return this.form.controls.confirmPassword.touched && this.form.hasError('contrasenas'); }
+  formatos(doc: Documento): string { return doc.soloImagen ? IMAGENES.join(',') : [...IMAGENES,'application/pdf'].join(','); }
+  private archivoValido(file: File, doc: Documento): boolean {
+    return file.size > 0 && file.size <= MAX_BYTES && (IMAGENES.includes(file.type) || (!doc.soloImagen && file.type === 'application/pdf'));
   }
-  onCiDocSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.ciDocFile = file;
-    this.ciDocName = file?.name ?? '';
-    this.showCiDocError = false;
-    this.setPreview(file, (v) => (this.ciDocPreview = v));
-  }
-  onGaranteSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.garanteFile = file;
-    this.garanteName = file?.name ?? '';
-    this.showGaranteError = false;
-    this.setPreview(file, (v) => (this.garantePreview = v));
-  }
-  onFachadaSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.fachadaFile = file;
-    this.fachadaName = file?.name ?? '';
-    this.showFachadaError = false;
-    this.setPreview(file, (v) => (this.fachadaPreview = v));
-  }
-  onDomicilioSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.domicilioFile = file;
-    this.domicilioName = file?.name ?? '';
-    this.showDomicilioError = false;
-    this.setPreview(file, (v) => (this.domicilioPreview = v));
-  }
-  onCroquisSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (file && !this.validateFile(file, this.RULE_DOC)) { input.value = ''; return; }
-    this.croquisFile = file;
-    this.croquisName = file?.name ?? '';
-    this.showCroquisError = false;
-    this.setPreview(file, (v) => (this.croquisPreview = v));
-  }
-
-  // ===== clear files
-  clearFotoPerfil(input: HTMLInputElement) {
+  onArchivo(doc: Documento, event: Event): void {
+    if (this.loading || this.registered || !this.documentos.some(d => d.clave === doc.clave)) return;
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    const file = input.files?.[0];
     input.value = '';
-    this.fotoPerfilFile = null; this.fotoPerfilName = ''; this.fotoPerfilPreview = null;
+    if (!file) return;
+    this.quitarArchivo(doc.clave);
+    if (!this.archivoValido(file, doc)) { this.archivoError[doc.clave] = 'Formato no admitido, archivo vacío o mayor a 5 MB.'; return; }
+    this.archivos[doc.clave] = file;
+    if (doc.soloImagen) this.fotoPreview = URL.createObjectURL(file);
   }
-  clearRecibo(input: HTMLInputElement) {
-    input.value = '';
-    this.reciboLuzFile = null; this.reciboLuzName = ''; this.reciboLuzPreview = null;
+  quitarArchivo(clave: ArchivoClave): void {
+    if (this.loading) return;
+    this.archivos[clave] = null;
+    delete this.archivoError[clave];
+    if (clave === 'foto_perfil_file' && this.fotoPreview) { URL.revokeObjectURL(this.fotoPreview); this.fotoPreview = null; }
   }
-  clearCiDoc(input: HTMLInputElement) {
-    input.value = '';
-    this.ciDocFile = null; this.ciDocName = ''; this.ciDocPreview = null;
+  private limpiarArchivos(): void {
+    if (this.fotoPreview) URL.revokeObjectURL(this.fotoPreview);
+    this.fotoPreview = null;
+    for (const doc of DOCUMENTOS) { this.archivos[doc.clave] = null; delete this.archivoError[doc.clave]; }
   }
-  clearGarante(input: HTMLInputElement) {
-    input.value = '';
-    this.garanteFile = null; this.garanteName = ''; this.garantePreview = null;
+  private normalizar(): void {
+    const v = this.form.getRawValue();
+    this.form.patchValue({ email:v.email.trim().toLowerCase(), nombres:v.nombres.trim(), apellidos:v.apellidos.trim(), telefono:v.telefono.trim(), nit:v.nit.trim(), ci:v.ci.replace(/\s+/g,'').toUpperCase(), ocupacion:v.ocupacion.trim(), direccion:v.direccion.trim() }, { emitEvent:false });
   }
-  clearFachada(input: HTMLInputElement) {
-    input.value = '';
-    this.fachadaFile = null; this.fachadaName = ''; this.fachadaPreview = null;
-  }
-  clearDomicilio(input: HTMLInputElement) {
-    input.value = '';
-    this.domicilioFile = null; this.domicilioName = ''; this.domicilioPreview = null;
-  }
-  clearCroquis(input: HTMLInputElement) {
-    input.value = '';
-    this.croquisFile = null; this.croquisName = ''; this.croquisPreview = null;
-  }
-
-  private clearAllAdoptanteFiles() {
-    this.reciboLuzFile = null; this.reciboLuzName = ''; this.reciboLuzPreview = null;
-    this.ciDocFile = null; this.ciDocName = ''; this.ciDocPreview = null;
-    this.garanteFile = null; this.garanteName = ''; this.garantePreview = null;
-    this.fachadaFile = null; this.fachadaName = ''; this.fachadaPreview = null;
-    this.domicilioFile = null; this.domicilioName = ''; this.domicilioPreview = null;
-    this.croquisFile = null; this.croquisName = ''; this.croquisPreview = null;
-
-    this.showReciboLuzError = false;
-    this.showCiDocError = false;
-    this.showGaranteError = false;
-    this.showFachadaError = false;
-    this.showDomicilioError = false;
-    this.showCroquisError = false;
-  }
-
-  // ===== validate files per role
-  private validateFiles(): boolean {
-    this.showFotoPerfilError = !this.fotoPerfilFile;
-
-    if (this.rol === 'ADOPTANTE') {
-      this.showReciboLuzError = !this.reciboLuzFile;
-      this.showCiDocError = !this.ciDocFile;
-      this.showGaranteError = !this.garanteFile;
-      this.showFachadaError = !this.fachadaFile;
-      this.showDomicilioError = !this.domicilioFile;
-      this.showCroquisError = !this.croquisFile;
-
-      return !(
-        this.showFotoPerfilError ||
-        this.showReciboLuzError ||
-        this.showCiDocError ||
-        this.showGaranteError ||
-        this.showFachadaError ||
-        this.showDomicilioError ||
-        this.showCroquisError
-      );
-    }
-
-    return !this.showFotoPerfilError;
-  }
-
-  // ===== wizard validation
-  private validateStep(step: number): boolean {
-    const rol = this.form.value.rol as RolRegistro;
-    if (!rol) {
-      this.showRolError = true;
-      this.toastWarn('Selecciona un rol (Tutor o Adoptante).');
-      return false;
-    }
-    this.rol = rol;
-
+  private validarPaso(step: number): boolean {
+    this.normalizar();
+    const c = this.form.controls;
     if (step === 0) {
-      ['email', 'password'].forEach((k) => this.f[k].markAsTouched());
-      if (this.f['email'].invalid || this.f['password'].invalid) {
-        this.toastError('Revisa tu correo y contraseña.');
-        return false;
-      }
-      return true;
+      const fields = [c.rol,c.email,c.password,c.confirmPassword];
+      fields.forEach(f => f.markAsTouched());
+      return fields.every(f => f.valid) && !this.form.hasError('contrasenas');
     }
-
     if (step === 1) {
-      const base = ['nombres', 'apellidos', 'telefono'];
-      base.forEach((k) => this.f[k].markAsTouched());
-
-      const roleKeys = rol === 'TUTOR'
-        ? ['nit']
-        : ['ci', 'ocupacion', 'direccion', 'edad', 'sexo'];
-
-      roleKeys.forEach((k) => this.f[k].markAsTouched());
-
-      const all = [...base, ...roleKeys];
-      if (all.some((k) => this.f[k].invalid)) {
-        this.toastError('Faltan datos del perfil o hay campos inválidos.');
-        return false;
-      }
-      return true;
+      const fields = [c.nombres,c.apellidos,c.telefono,...(this.rol === 'TUTOR' ? [c.nit] : this.adoptanteCampos.map(k => c[k]))];
+      fields.forEach(f => f.markAsTouched());
+      return fields.every(f => f.valid);
     }
-
-    if (step === 2) {
-      const ok = this.validateFiles();
-      if (!ok) this.toastError('Faltan documentos obligatorios.');
-      return ok;
+    let valid = true;
+    for (const doc of this.documentos) {
+      const file = this.archivos[doc.clave];
+      if (!file && doc.requerido) { this.archivoError[doc.clave] = 'Adjunta este archivo obligatorio.'; valid = false; }
+      else if (file && !this.archivoValido(file, doc)) { this.archivoError[doc.clave] = 'Archivo inválido.'; valid = false; }
     }
-
-    return true;
+    return valid;
   }
-
-  nextStep() {
-    if (!this.validateStep(this.step)) return;
-    if (this.step < 2) this.step++;
-  }
-
-  prevStep() {
-    if (this.step > 0) this.step--;
-  }
-
-  // ===== SUBMIT FINAL
-  onSubmitFinal() {
-    for (let s = 0; s <= 2; s++) {
-      if (!this.validateStep(s)) { this.step = s; return; }
+  nextStep(): void { if (!this.loading && !this.registered && this.step < 2 && this.validarPaso(this.step)) this.step++; }
+  prevStep(): void { if (!this.loading && !this.registered && this.step > 0) this.step--; }
+  onSubmitFinal(): void {
+    if (this.loading || this.registered || this.step !== 2) return;
+    this.errorRegistro = '';
+    for (let s=0; s<3; s++) if (!this.validarPaso(s)) { this.step=s; return; }
+    if (this.form.invalid) return;
+    const v = this.form.getRawValue();
+    if (v.rol !== 'TUTOR' && v.rol !== 'ADOPTANTE') return;
+    const data = new FormData();
+    data.append('rol',v.rol);
+    data.append('email',v.email);
+    data.append('password',v.password);
+    data.append('nombres',v.nombres);
+    data.append('apellidos',v.apellidos);
+    data.append('telefono',v.telefono);
+    if (v.rol === 'TUTOR') { if (v.nit) data.append('nit',v.nit); }
+    else {
+      data.append('ci',v.ci);
+      data.append('tiene_patio',String(v.tiene_patio));
+      data.append('ocupacion',v.ocupacion);
+      data.append('direccion',v.direccion);
+      data.append('fecha_nacimiento',v.fecha_nacimiento);
+      data.append('sexo',v.sexo);
     }
-
+    for (const doc of this.documentos) {
+      const file = this.archivos[doc.clave];
+      if (file) data.append(doc.clave,file,file.name);
+    }
     this.loading = true;
-    const rol = this.form.value.rol as RolRegistro;
-    this.rol = rol;
-
-    const fd = new FormData();
-    fd.append('email', String(this.form.value.email || '').trim().toLowerCase());
-    fd.append('password', String(this.form.value.password || ''));
-    fd.append('rol', rol);
-    fd.append('nombres', String(this.form.value.nombres || '').trim());
-    fd.append('apellidos', String(this.form.value.apellidos || '').trim());
-    fd.append('telefono', String(this.form.value.telefono || '').trim());
-
-    fd.append('foto_perfil_file', this.fotoPerfilFile as File);
-
-    if (rol === 'TUTOR') {
-      fd.append('nit', String(this.form.value.nit || '').trim());
-    } else {
-      fd.append('ci', String(this.form.value.ci || '').trim());
-      fd.append('tiene_patio', String(!!this.form.value.tiene_patio));
-      fd.append('ocupacion', String(this.form.value.ocupacion || '').trim());
-      fd.append('direccion', String(this.form.value.direccion || '').trim());
-      fd.append('edad', String(this.form.value.edad ?? ''));
-      fd.append('sexo', String(this.form.value.sexo || '').trim());
-
-      fd.append('recibo_luz_file', this.reciboLuzFile as File);
-      fd.append('ci_file', this.ciDocFile as File);
-      fd.append('garante_file', this.garanteFile as File);
-      fd.append('fachada_file', this.fachadaFile as File);
-      fd.append('domicilio_file', this.domicilioFile as File);
-      fd.append('croquis_file', this.croquisFile as File);
+    this.http.post<unknown>(this.endpoint,data).pipe(takeUntilDestroyed(this.destroyRef),finalize(() => this.loading=false)).subscribe({
+      next: () => {
+        this.registered=true;
+        this.errorRegistro = '';
+        this.form.reset();
+        this.limpiarArchivos();
+        this.msg.add({ severity:'success',summary:'Registro completado',detail:'Tu cuenta fue creada correctamente.' });
+      },
+      error: (err: unknown) => this.mostrarError(err)
+    });
+  }
+  private mostrarError(err: unknown): void {
+    let mensaje='No se pudo completar el registro. Intenta nuevamente.';
+    if (err instanceof HttpErrorResponse) {
+      if (err.status===0) mensaje='No se pudo conectar con el servidor.';
+      else if (err.status===429) mensaje='Demasiados intentos de registro. Intenta más tarde.';
+      else if (err.status===413) mensaje='Los archivos superan el tamaño permitido.';
+      else if (err.status===401 || err.status===403) mensaje='El servidor rechazó el acceso al registro.';
+      else if (err.status===400) {
+        mensaje='Revisa los datos. Puede existir una cuenta o un CI registrado, o una validación del servidor pendiente.';
+        const body: unknown=err.error;
+        if (body && typeof body==='object' && !Array.isArray(body)) {
+          if ('password' in body) { this.step=0; mensaje='Django rechazó la contraseña. Utiliza una contraseña larga, no común, no solo numérica y diferente de tus datos personales.'; }
+          else if ('email' in body || 'rol' in body) this.step=0;
+          else if (DOCUMENTOS.some(d => d.clave in body)) { this.step=2; mensaje='El servidor rechazó uno de los documentos. Revisa su formato y contenido.'; }
+          else if (['nombres','apellidos','telefono','nit','ci','tiene_patio','ocupacion','direccion','fecha_nacimiento','sexo'].some(k => k in body)) this.step=1;
+        }
+      }
     }
-
-    this.http.post(`${API_URL}/registro/`, fd)
-      .pipe(finalize(() => (this.loading = false)))
-      .subscribe({
-        next: () => {
-          this.toastSuccess('Cuenta creada correctamente. Ahora puedes iniciar sesión.');
-          setTimeout(() => this.router.navigate(['/auth/login']), 1200);
-        },
-        error: (err) => {
-          const data = err?.error;
-          const msg =
-            data?.detail ||
-            data?.email?.[0] ||
-            data?.password?.[0] ||
-            data?.rol?.[0] ||
-            data?.nombres?.[0] ||
-            data?.apellidos?.[0] ||
-            data?.telefono?.[0] ||
-            data?.nit?.[0] ||
-            data?.ci?.[0] ||
-            data?.ocupacion?.[0] ||
-            data?.direccion?.[0] ||
-            data?.edad?.[0] ||
-            data?.sexo?.[0] ||
-            data?.foto_perfil_file?.[0] ||
-            data?.recibo_luz_file?.[0] ||
-            data?.ci_file?.[0] ||
-            data?.garante_file?.[0] ||
-            data?.fachada_file?.[0] ||
-            data?.domicilio_file?.[0] ||
-            data?.croquis_file?.[0] ||
-            'No se pudo completar el registro. Verifica los datos.';
-          this.toastError(msg);
-        },
-      });
+    this.errorRegistro=mensaje;
+    this.msg.add({ severity:'error',summary:'Registro no completado',detail:mensaje });
   }
-
-  goToLogin() {
-    this.router.navigate(['/auth/login']);
-  }
+  goToLogin(): void { if (!this.loading) void this.router.navigate(['/auth/login']).catch(() => false); }
 }

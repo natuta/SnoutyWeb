@@ -1,171 +1,96 @@
-<div class="mascotas-container">
-
-  <!-- ================= FILTROS ================= -->
+<div class="mascotas-container" *ngIf="canRead; else denied">
   <div class="search-card">
     <h2 class="title">Encuentra a tu nuevo compañero 🐾</h2>
-    <div class="subtitle">Filtra por nombre, especie, raza o sexo</div>
-
+    <p class="subtitle">Filtra por nombre, especie, raza o sexo</p>
     <div class="filters">
-
-      <div class="filter-item">
-        <label class="field-label"><i class="pi pi-tag"></i> Nombre</label>
-        <p-autoComplete
-          [(ngModel)]="nombreTexto"
-          [suggestions]="nombresSugeridos"
-          (completeMethod)="buscarNombres($event)"
-          (ngModelChange)="aplicarFiltros()"
-          placeholder="Ej: Luna, Max..."
-        ></p-autoComplete>
-      </div>
-
-      <div class="filter-item">
-        <label class="field-label"><i class="pi pi-github"></i> Especie</label>
-        <p-autoComplete
-          [(ngModel)]="especieTexto"
-          [suggestions]="especiesSugeridas"
-          (completeMethod)="buscarEspecies($event)"
-          (ngModelChange)="aplicarFiltros()"
-          placeholder="Perro, Gato..."
-        ></p-autoComplete>
-      </div>
-
-      <div class="filter-item">
-        <label class="field-label"><i class="pi pi-sitemap"></i> Raza</label>
-        <p-autoComplete
-          [(ngModel)]="razaTexto"
-          [suggestions]="razasSugeridas"
-          (completeMethod)="buscarRazas($event)"
-          (ngModelChange)="aplicarFiltros()"
-          placeholder="Labrador, Siamés..."
-        ></p-autoComplete>
-      </div>
-
-      <div class="filter-item">
-        <label class="field-label"><i class="pi pi-heart"></i> Sexo</label>
-        <div class="sexo-chips">
-          <div class="chip" [class.active]="sexoSeleccionado===''" (click)="sexoSeleccionado=''; aplicarFiltros()">Todos</div>
-          <div class="chip" [class.active]="sexoSeleccionado==='M'" (click)="sexoSeleccionado='M'; aplicarFiltros()">Macho</div>
-          <div class="chip" [class.active]="sexoSeleccionado==='F'" (click)="sexoSeleccionado='F'; aplicarFiltros()">Hembra</div>
-        </div>
-      </div>
-
-      <div class="filter-item">
-        <button
-          pButton
-          class="p-button-outlined"
-          icon="pi pi-times"
-          label="Limpiar"
-          (click)="limpiarFiltros()"
-        ></button>
-      </div>
-
+      <div class="filter-item"><label class="field-label" for="buscarNombre">Nombre</label><input #nombre id="buscarNombre" pInputText [value]="filtros.nombre" maxlength="100" (input)="setFiltro('nombre', nombre.value)" placeholder="Ej: Luna, Max..." /></div>
+      <div class="filter-item"><label class="field-label" for="buscarEspecie">Especie</label><input #especie id="buscarEspecie" pInputText [value]="filtros.especie" maxlength="100" (input)="setFiltro('especie', especie.value)" placeholder="Perro, gato..." /></div>
+      <div class="filter-item"><label class="field-label" for="buscarRaza">Raza</label><input #raza id="buscarRaza" pInputText [value]="filtros.raza" maxlength="100" (input)="setFiltro('raza', raza.value)" placeholder="Labrador, siamés..." /></div>
+      <div class="filter-item"><span class="field-label">Sexo</span><div class="sexo-chips"><button *ngFor="let s of sexos" type="button" class="chip" [class.active]="sexoSeleccionado === s.value" [attr.aria-pressed]="sexoSeleccionado === s.value" (click)="setSexo(s.value)">{{ s.label }}</button></div></div>
+      <div class="filter-item"><button pButton type="button" class="p-button-outlined" icon="pi pi-times" label="Limpiar filtros" (click)="limpiarFiltros()"></button></div>
     </div>
   </div>
-
-  <!-- ================= LISTADO ================= -->
   <div class="grid-card">
-
-    <div class="grid-header">
-      <div class="total">Total: <strong>{{ mascotasFiltradas.length || 0 }}</strong></div>
-      <div *ngIf="loading" class="total">Cargando...</div>
-    </div>
-
-    <div class="pets-grid" *ngIf="mascotasFiltradas.length; else emptyTpl">
-      <div class="pet-card"
-           *ngFor="let m of mascotasFiltradas; trackBy: trackByMascotaId"
-           (click)="onClickMascota(m)">
-
+    <div class="grid-header"><span>Total: <strong>{{ mascotasFiltradas.length }}</strong></span><button pButton type="button" icon="pi pi-refresh" label="Actualizar" [disabled]="loading || mostrarModal" [loading]="loading" (click)="cargarMascotas()"></button></div>
+    <p *ngIf="loadError" class="error" role="alert">{{ loadError }}</p>
+    <p *ngIf="loading" role="status">Cargando mascotas...</p>
+    <div class="pets-grid" *ngIf="loaded && mascotasFiltradas.length">
+      <article class="pet-card" *ngFor="let m of mascotasFiltradas; trackBy: trackByMascotaId">
         <div class="img-wrap">
-          <img *ngIf="!imgFailed(m.id)"
-               class="pet-img"
-               [src]="getFotoMascota(m)"
-               (error)="onImgError(m.id)"
-               alt="Foto mascota" />
-
-          <div class="placeholder" *ngIf="imgFailed(m.id)">
-            <i class="pi pi-image" style="font-size:2rem;"></i>
-            <span>Sin foto</span>
-          </div>
-
-          <div class="badge-row">
-            <span class="badge">{{ getSexoLabel(m) }}</span>
-            <span class="badge">{{ getEdadLabel(m) }}</span>
-            <span class="badge">{{ getEstadoLabel(m) }}</span>
-          </div>
+          <img *ngIf="getFotoMascota(m) as foto; else sinFoto" class="pet-img" [src]="foto" (error)="onImgError(m.id)" [alt]="'Foto de ' + m.nombre" loading="lazy" referrerpolicy="no-referrer" />
+          <div class="badge-row"><span class="badge">{{ getSexoLabel(m) }}</span><span class="badge">{{ getEdadLabel(m) }}</span><span class="badge">Disponible</span></div>
         </div>
-
-        <div class="pet-body">
-          <div>
-            <div class="pet-name">{{ m.nombre }}</div>
-            <div class="pet-sub">{{ m.especie_nombre || '—' }} · {{ m.raza_nombre || '—' }}</div>
-            <div class="pet-sub"><i class="pi pi-map-marker"></i> {{ m.ubicacion || '—' }}</div>
-          </div>
-
-          <button
-            pButton
-            type="button"
-            label="Ver detalles"
-            class="p-button-rounded p-button-sm"
-            (click)="$event.stopPropagation(); onClickMascota(m)"
-          ></button>
+        <div class="pet-body"><div><div class="pet-name">{{ m.nombre }}</div><div class="pet-sub">{{ m.especie_nombre || '—' }} · {{ m.raza_nombre || '—' }}</div><div class="pet-sub"><i class="pi pi-map-marker" aria-hidden="true"></i> {{ m.ubicacion || '—' }}</div></div>
+          <button pButton type="button" label="Ver detalles" icon="pi pi-eye" class="p-button-rounded p-button-sm" (click)="onClickMascota(m)"></button>
         </div>
-
-      </div>
+      </article>
     </div>
-
-    <ng-template #emptyTpl>
-      <div class="empty">
-        <i class="pi pi-search"></i><br />
-        No hay mascotas para mostrar con esos filtros.
+    <div class="empty" *ngIf="loaded && !mascotasFiltradas.length">No hay mascotas disponibles con esos filtros.</div>
+  </div>
+  <p-dialog *ngIf="mostrarModal && selectedMascota" [(visible)]="mostrarModal" [modal]="true" [dismissableMask]="false" [draggable]="false" [closable]="!navigating" [closeOnEscape]="!navigating" [style]="{ width:'900px', maxWidth:'96vw' }" (onHide)="cerrarModal()" [header]="selectedMascota.nombre">
+    <ng-container *ngIf="selectedMascota as m">
+      <div class="dlg-body">
+        <div class="dlg-photo"><img *ngIf="getFotoMascota(m) as foto; else sinFoto" class="pet-img" [src]="foto" [alt]="'Foto de ' + m.nombre" referrerpolicy="no-referrer" (error)="onImgError(m.id)" /></div>
+        <div>
+          <div class="info-grid">
+            <div class="info-item"><div class="k">Especie</div><div class="v">{{ m.especie_nombre }}</div></div>
+            <div class="info-item"><div class="k">Raza</div><div class="v">{{ m.raza_nombre }}</div></div>
+            <div class="info-item"><div class="k">Sexo</div><div class="v">{{ getSexoLabel(m) }}</div></div>
+            <div class="info-item"><div class="k">Edad</div><div class="v">{{ getEdadLabel(m) }}</div></div>
+            <div class="info-item"><div class="k">Color</div><div class="v">{{ m.color || '—' }}</div></div>
+            <div class="info-item"><div class="k">Tamaño</div><div class="v">{{ m.tamanio || '—' }}</div></div>
+            <div class="info-item"><div class="k">Estado</div><div class="v">Disponible</div></div>
+            <div class="info-item"><div class="k">Ubicación</div><div class="v">{{ m.ubicacion || '—' }}</div></div>
+          </div>
+          <div class="desc-box"><div class="k">Descripción</div>{{ m.descripcion || 'Sin descripción registrada.' }}</div>
+        </div>
       </div>
+      <section class="medical" aria-label="Información veterinaria de solo lectura">
+        <h3><i class="pi pi-heart" aria-hidden="true"></i> Información veterinaria</h3>
+        <small>Consulta de solo lectura. Los datos corresponden a los registros veterinarios del sistema.</small>
+        <p *ngIf="medicalLoading" role="status">Consultando cartilla y vacunas...</p>
+        <div *ngIf="medicalError" role="alert" class="error"><p>{{ medicalError }}</p><button pButton type="button" label="Reintentar" icon="pi pi-refresh" (click)="cargarSalud()"></button></div>
+        <ng-container *ngIf="!medicalLoading && !medicalError">
+          <h4>Cartilla médica</h4>
+          <ng-container *ngIf="cartilla as c; else sinCartilla">
+            <div class="info-grid">
+              <div class="info-item"><div class="k">Fecha del registro</div>{{ c.fecha | date:'dd/MM/yyyy HH:mm':'-0400' }}</div>
+              <div class="info-item"><div class="k">Esterilización</div>{{ c.esterilizado ? 'Sí' : 'No' }}</div>
+              <div class="info-item"><div class="k">Peso (kg)</div>{{ c.peso_kg ?? 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Temperatura (°C)</div>{{ c.temperatura_c ?? 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Condición corporal</div>{{ c.condicion_corporal || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Deshidratación</div>{{ c.estado_deshidratacion || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Frecuencia cardíaca (lpm)</div>{{ c.frec_cardiaca_lpm ?? 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Frecuencia respiratoria (rpm)</div>{{ c.frec_respiratoria_rpm ?? 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Actitud</div>{{ c.actitud || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Locomoción</div>{{ c.locomocion || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Enfermedades anteriores</div>{{ c.enfermedades_anteriores || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Alergias</div>{{ c.alergias || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Mucosa oral y conjuntival</div>{{ c.mucosa_oral_conjuntival || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Mucosa íntima</div>{{ c.mucosa_intima || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Mucosa rectal</div>{{ c.mucosa_rectal || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Ojos</div>{{ c.mucosa_ojos || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Nódulos</div>{{ c.mucosa_nodulos || 'Sin dato' }}</div>
+              <div class="info-item"><div class="k">Piel</div>{{ c.mucosa_piel || 'Sin dato' }}</div>
+            </div>
+          </ng-container>
+          <ng-template #sinCartilla><p>No hay cartilla médica registrada.</p></ng-template>
+          <h4>Vacunas aplicadas</h4>
+          <div class="table-wrap"><p-table [value]="vacunas" dataKey="id" [paginator]="true" [rows]="5">
+            <ng-template pTemplate="header"><tr><th>Vacuna</th><th>Fecha de aplicación</th><th>Observación</th></tr></ng-template>
+            <ng-template pTemplate="body" let-v><tr><td>{{ v.vacuna_nombre }}</td><td>{{ v.fecha_aplicacion }}</td><td>{{ v.observacion || '—' }}</td></tr></ng-template>
+            <ng-template pTemplate="emptymessage"><tr><td colspan="3">No hay aplicaciones de vacunas registradas.</td></tr></ng-template>
+          </p-table></div>
+        </ng-container>
+      </section>
+      <p *ngIf="isAdoptante && tienePendiente(m)" role="status">Ya tienes una solicitud pendiente para esta mascota.</p>
+      <p *ngIf="navigationError" class="error" role="alert">{{ navigationError }}</p>
+    </ng-container>
+    <ng-template pTemplate="footer">
+      <button pButton type="button" class="p-button-outlined" icon="pi pi-times" label="Cerrar" [disabled]="navigating" (click)="cerrarModal()"></button>
+      <ng-container *ngIf="selectedMascota as m"><button *ngIf="isAdoptante" pButton type="button" icon="pi pi-send" label="Solicitar adopción" [loading]="navigating" [disabled]="!canSolicitar(m)" (click)="irASolicitudAdopcion(m)"></button></ng-container>
     </ng-template>
-
-  </div>
-
+  </p-dialog>
 </div>
-
-<!-- ================= MODAL DETALLE ================= -->
-<p-dialog
-  [(visible)]="mostrarModal"
-  [modal]="true"
-  [dismissableMask]="true"
-  [draggable]="false"
-  [style]="{ width: '900px', maxWidth: '96vw' }"
-  (onHide)="cerrarModal()"
->
-  <ng-template pTemplate="header">
-    <div>
-      <div style="font-weight:900; font-size:1.15rem;">
-        {{ selectedMascota?.nombre || 'Detalle de mascota' }}
-      </div>
-      <div style="opacity:.75;">
-        {{ selectedMascota?.especie_nombre || '—' }} · {{ selectedMascota?.raza_nombre || '—' }}
-      </div>
-    </div>
-  </ng-template>
-
-  <div class="dlg-body" *ngIf="selectedMascota as m">
-    <img class="dlg-img" [src]="getFotoMascota(m)" (error)="onImgError(m.id)" alt="Foto mascota" />
-
-    <div>
-      <div class="info-grid">
-        <div class="info-item"><div class="k">Sexo</div><div class="v">{{ getSexoLabel(m) }}</div></div>
-        <div class="info-item"><div class="k">Edad</div><div class="v">{{ getEdadLabel(m) }}</div></div>
-        <div class="info-item"><div class="k">Estado</div><div class="v">{{ getEstadoLabel(m) }}</div></div>
-        <div class="info-item"><div class="k">Ubicación</div><div class="v">{{ m.ubicacion || '—' }}</div></div>
-      </div>
-
-      <div class="desc-box">
-        <div class="k">Descripción</div>
-        <div class="desc">{{ m.descripcion || 'Sin descripción registrada.' }}</div>
-      </div>
-    </div>
-  </div>
-
-  <ng-template pTemplate="footer">
-    <button pButton type="button" class="p-button-outlined" icon="pi pi-times" label="Cerrar" (click)="cerrarModal()"></button>
-    <button pButton type="button" icon="pi pi-send" label="Solicitar adopción"
-            (click)="selectedMascota && irASolicitudAdopcion(selectedMascota)">
-    </button>
-  </ng-template>
-</p-dialog>
+<ng-template #sinFoto><div class="placeholder"><i class="pi pi-image" aria-hidden="true" style="font-size:2rem"></i><span>Sin foto disponible</span></div></ng-template>
+<ng-template #denied><p role="alert">Inicia sesión con un usuario autorizado para consultar mascotas.</p></ng-template>

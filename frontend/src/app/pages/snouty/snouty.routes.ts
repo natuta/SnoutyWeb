@@ -1,135 +1,113 @@
 import { Routes } from '@angular/router';
-
-import { SnoutyEspeciesPage } from './especies/especies';
-import { SnoutyRazasPage } from './razas/razas';
-import { SnoutyUsuariosPage } from './usuarios/usuarios';
-
-import { SnoutyMascotasPage } from './mascotas/mascotas';
-import { SnoutyFotosMascotaPage } from './fotos/fotos';
-import { SnoutyHistorialesPage } from './cartillas-medicas/historiales';
-import { SnoutyCartillasPage } from './cartillas-medicas/cartillas';
-import { SnoutyVacunasPage } from './vacunas/vacunas';
-import { SnoutySolicitudesAdopcionPage } from './solicitudes/solicitudes';
-import { SnoutyValoracionesPage } from './valoraciones/valoraciones';
-import { MascotasDashboard } from './buscador/mascotas-dashboard';
-
-import { SeguimientoPage } from './seguimientos/seguimiento';
-
 import { RoleGuard } from '../auth/guards/role.guard';
-import { ReportesAdminPage } from './reports/reportes-admin';
 
 const ROLES = {
-  ADMIN: ['ADMIN'] as const,
-  ADMIN_TUTOR: ['ADMIN', 'TUTOR'] as const,
-  TUTOR: ['TUTOR'] as const,
-  ADOPTANTE: ['ADOPTANTE'] as const,
-
-  // ✅ CORREGIDO: el ADMIN también puede entrar (solo lectura en backend)
-  SEGUIMIENTO: ['ADMIN', 'TUTOR', 'ADOPTANTE'] as const,
-
-  ALL: ['ADMIN', 'TUTOR', 'ADOPTANTE'] as const,
-};
+  ADMIN: ['ADMIN'],
+  ADMIN_TUTOR: ['ADMIN', 'TUTOR'],
+  ALL: ['ADMIN', 'TUTOR', 'ADOPTANTE']
+} as const;
 
 export const SNOUTY_ROUTES: Routes = [
-  // =========================
-  // SOLO ADMIN
-  // =========================
   {
     path: 'especies',
-    component: SnoutyEspeciesPage,
+    loadComponent: () =>
+      import('./especies/especies')
+        .then(m => m.SnoutyEspeciesPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN },
+    data: { roles: ROLES.ADMIN }
   },
   {
     path: 'razas',
-    component: SnoutyRazasPage,
+    loadComponent: () =>
+      import('./razas/razas')
+        .then(m => m.SnoutyRazasPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN },
+    data: { roles: ROLES.ADMIN }
   },
   {
     path: 'usuarios',
-    component: SnoutyUsuariosPage,
+    loadComponent: () =>
+      import('./usuarios/usuarios')
+        .then(m => m.SnoutyUsuariosPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN },
+    data: { roles: ROLES.ADMIN }
   },
-
-  // =========================
-  // ADMIN + TUTOR
-  // =========================
   {
     path: 'mascotas',
-    component: SnoutyMascotasPage,
+    loadComponent: () =>
+      import('./mascotas/mascotas')
+        .then(m => m.SnoutyMascotasPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN_TUTOR },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
   {
     path: 'fotos-mascota',
-    component: SnoutyFotosMascotaPage,
+    loadComponent: () =>
+      import('./fotos/fotos')
+        .then(m => m.SnoutyFotosMascotaPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN_TUTOR },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
   {
     path: 'historiales-medicos',
-    component: SnoutyHistorialesPage,
+    loadComponent: () =>
+      import('./cartillas-medicas/historiales')
+        .then(m => m.SnoutyHistorialesPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN_TUTOR },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
   {
     path: 'cartillas-medicas',
-    component: SnoutyCartillasPage,
+    loadComponent: () =>
+      import('./cartillas-medicas/cartillas')
+        .then(m => m.SnoutyCartillasPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN_TUTOR },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
   {
     path: 'vacunas',
-    component: SnoutyVacunasPage,
+    loadComponent: () =>
+      import('./vacunas/vacunas')
+        .then(m => m.SnoutyVacunasPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN_TUTOR },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
-
-  // =========================
-  // SEGUIMIENTO (ADMIN/TUTOR/ADOPTANTE)
-  // =========================
   {
     path: 'seguimiento',
-    component: SeguimientoPage,
+    loadComponent: () =>
+      import('./seguimientos/seguimiento')
+        .then(m => m.SeguimientoPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.SEGUIMIENTO },
+    data: { roles: ROLES.ALL }
   },
-
-  // =========================
-  // TODOS
-  // =========================
   {
     path: 'solicitudes-adopcion',
-    component: SnoutySolicitudesAdopcionPage,
+    loadComponent: () =>
+      import('./solicitudes/solicitudes')
+        .then(m => m.SnoutySolicitudesAdopcionPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ALL },
+    data: { roles: ROLES.ALL }
   },
   {
     path: 'valoraciones',
-    component: SnoutyValoracionesPage,
+    loadComponent: () =>
+      import('./valoraciones/valoraciones')
+        .then(m => m.SnoutyValoracionesPage),
     canActivate: [RoleGuard],
-    data: { roles: ROLES.ALL },
+    data: { roles: ROLES.ADMIN_TUTOR }
   },
-
-  // =========================
-  // SOLO ADOPTANTE
-  // =========================
-  {
-    path: 'mascotas-disponibles',
-    component: MascotasDashboard,
-    canActivate: [RoleGuard],
-    data: { roles: ROLES.ADOPTANTE },
-  },
-
-  // =========================
-  // SOLO ADMIN
-  // =========================
   {
     path: 'reportes',
-    component: ReportesAdminPage,
-    canActivate: [RoleGuard],
-    data: { roles: ROLES.ADMIN },
+    redirectTo: '/reportes',
+    pathMatch: 'full'
   },
+  {
+    path: 'mascotas-disponibles',
+    redirectTo: '/mascotas-disponibles',
+    pathMatch: 'full'
+  },
+  {
+    path: '**',
+    redirectTo: '/notfound'
+  }
 ];

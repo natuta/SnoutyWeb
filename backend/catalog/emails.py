@@ -1,106 +1,56 @@
-
-# catalog/emails.py
-
+"""Notificaciones de seguimiento mediante el backend SMTP de Django."""
 import logging
-
-from .gmail_sender import send_gmail
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.mail import send_mail
+from django.core.validators import validate_email
+from smtplib import SMTPException
 
 logger = logging.getLogger(__name__)
 
 
-# ============================================================
-# ENVIAR RECORDATORIO AL ADOPTANTE
-# ============================================================
-
-def send_email_adoptante_recordatorio(
-    cfg,
-    titulo_extra="Recordatorio"
-):
-    sol = cfg.solicitud
-
-    mascota_nombre = sol.mascota.nombre
-
-    adoptante_email = (
-        sol.perfil_adoptante.user.email or ""
-    ).strip()
-
-    if not adoptante_email:
-        raise ValueError(
-            "El adoptante no tiene correo electrónico registrado."
-        )
-
-    subject = f"Snouty | Seguimiento: {mascota_nombre}"
-
-    body = (
-        f"Hola 👋\n\n"
-        f"{titulo_extra}.\n\n"
-        f"Por favor, ingresa a Snouty y sube "
-        f"una fotografía como evidencia del "
-        f"seguimiento de {mascota_nombre}.\n\n"
-        f"Gracias,\n"
-        f"Equipo Snouty"
-    )
-
-    return send_gmail(
-        adoptante_email,
-        subject,
-        body
-    )
-
-# ============================================================
-# NOTIFICAR AL TUTOR CUANDO SE SUBE UNA EVIDENCIA
-# ============================================================
-def send_email_tutor_evidencia(evidencia):
-
-    sol = evidencia.solicitud
-
-    mascota_nombre = sol.mascota.nombre
-
-    tutor_email = (
-        sol.mascota.perfil_tutor.user.email or ""
-    ).strip()
-
-    if not tutor_email:
-        raise ValueError(
-            "El tutor no tiene un correo electrónico registrado."
-        )
-
-    subject = f"Snouty | Evidencia subida: {mascota_nombre}"
-
-    body = (
-        f"Hola 👋\n\n"
-        f"El adoptante subió una evidencia "
-        f"de seguimiento.\n\n"
-        f"Mascota: {mascota_nombre}\n"
-        f"Solicitud ID: {sol.id}\n"
-        f"Fecha de evidencia: {evidencia.fecha}\n"
-        f"Observaciones: {evidencia.obs or '-'}\n\n"
-        f"Equipo Snouty"
-    )
-
+def send_notification(to_email, subject, body):
+    recipient = (to_email or '').strip()
     try:
-        resultado = send_gmail(
-            tutor_email,
-            subject,
-            body
-        )
+        validate_email(recipient)
+        if not settings.EMAIL_HOST_USER or not settings.EMAIL_HOST_PASSWORD:
+            logger.error('SMTP no configurado.')
+            return False
+        return send_mail(subject, body, settings.DEFAULT_FROM_EMAIL,
+                         [recipient], fail_silently=False) == 1
+    except (ValidationError, ValueError, SMTPException, OSError) as exc:
+        logger.warning('Fallo de correo SMTP (%s).', type(exc).__name__)
+        return False
 
-        if resultado is False or resultado == 0:
-            raise RuntimeError(
-                "El servicio de Gmail no confirmó el envío."
-            )
 
-        logger.info(
-            "Notificación al tutor procesada "
-            "para evidencia %s",
-            evidencia.id
-        )
+def send_email_adoptante_recordatorio(cfg, titulo_extra='Notificación de seguimiento'):
+    """Nombre conservado por compatibilidad con tasks.py y views.py."""
+    sol = cfg.solicitud
+    adoptante = sol.perfil_adoptante.user
+    if (sol.estado != 'APROBADA' or not cfg.activo or not cfg.inicio
+            or cfg.vencido() or cfg.perfil_tutor_id != sol.mascota.perfil_tutor_id
+            or not adoptante.is_active or not cfg.perfil_tutor.user.is_active):
+        return False
+    nombre = ' '.join(sol.mascota.nombre.split())
+    return send_notification(
+        adoptante.email,
+        f'SNOUTY | Seguimiento: {nombre}',
+        f'{titulo_extra}.\n\nIngresa a SNOUTY para enviar una fotografía '
+        f'como evidencia del seguimiento de {nombre}.\n\nEquipo SNOUTY',
+    )
 
-        return resultado
 
-    except Exception:
-        logger.exception(
-            "Error notificando la evidencia %s",
-            evidencia.id
-        )
-        raise
+def send_email_tutor_evidencia(evidencia):
+    cfg = evidencia.seguimiento
+    sol = cfg.solicitud
+    tutor = cfg.perfil_tutor.user
+    if (sol.estado != 'APROBADA' or cfg.perfil_tutor_id != sol.mascota.perfil_tutor_id
+            or not tutor.is_active):
+        return False
+    nombre = ' '.join(sol.mascota.nombre.split())
+    return send_notification(
+        tutor.email,
+        f'SNOUTY | Evidencia recibida: {nombre}',
+        f'Se registró una evidencia del seguimiento de {nombre}.\n\n'
+        'Ingresa a SNOUTY para consultar la fotografía y sus observaciones.\n\nEquipo SNOUTY',
+    )

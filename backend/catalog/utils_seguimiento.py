@@ -1,46 +1,14 @@
-from datetime import timedelta
-import calendar
+"""Fecha del siguiente envío de una notificación por correo."""
+from datetime import datetime, time, timedelta
+from django.utils import timezone
 
-def next_date(base_date, frecuencia: str):
-    """
-    Calcula la próxima fecha de envío.
-    - DIARIO: +1 día
-    - SEMANAL: +7 días
-    - QUINCENAL: +15 días
-    - MENSUAL: conserva el mismo día del mes siguiente
-    - TRIMESTRAL: conserva el mismo día, 3 meses adelante
-    - default: 30 días
-    """
-    freq = (frecuencia or "").upper()
 
-    if freq == "DIARIO":
-        return base_date + timedelta(days=1)
-
-    if freq == "SEMANAL":
-        return base_date + timedelta(days=7)
-
-    if freq == "QUINCENAL":
-        return base_date + timedelta(days=15)
-
-    if freq == "MENSUAL":
-        # conservar día del mes en el mes siguiente
-        y, m = base_date.year, base_date.month + 1
-        if m == 13:
-            m = 1
-            y += 1
-        last_day = calendar.monthrange(y, m)[1]
-        d = min(base_date.day, last_day)
-        return base_date.replace(year=y, month=m, day=d)
-
-    if freq == "TRIMESTRAL":
-        # conservar día, 3 meses adelante
-        y, m = base_date.year, base_date.month + 3
-        while m > 12:
-            m -= 12
-            y += 1
-        last_day = calendar.monthrange(y, m)[1]
-        d = min(base_date.day, last_day)
-        return base_date.replace(year=y, month=m, day=d)
-
-    # default seguro
-    return base_date + timedelta(days=30)
+def next_followup(cfg, anchor=None):
+    if not cfg.inicio or not cfg.activo or cfg.modo != 'AUTO' or cfg.vencido():
+        return None
+    if type(cfg.frecuencia) is not int or cfg.frecuencia not in (15, 30, 90):
+        raise ValueError('Frecuencia de notificación inválida.')
+    day = (anchor or timezone.localdate()) + timedelta(days=cfg.frecuencia)
+    if day >= cfg.fecha_fin():
+        return None
+    return timezone.make_aware(datetime.combine(day, time.min), timezone.get_current_timezone())

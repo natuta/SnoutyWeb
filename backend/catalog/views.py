@@ -1,1360 +1,436 @@
-# catalog/views.py
-from datetime import date, timedelta
+"""API SNOUTY: usar con models, serializers y permissions consolidados."""
+import logging
+import secrets
+from datetime import datetime, time, timedelta
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.core.exceptions import FieldError
-from django.db.models import Avg, Count, Q, OuterRef, Exists
+from django.core.exceptions import ValidationError as ModelValidationError
+from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import Avg, Count, Max, Q
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
-
-from rest_framework import viewsets, permissions, filters, status
+from rest_framework import filters, mixins, permissions, serializers, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, MethodNotAllowed
-from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.throttling import SimpleRateThrottle
 
-from .models import (
-    Especie,
-    Raza,
-    Mascota,
-    FotoMascota,
-    HistorialMedico,
-    CartillaMedica,
-    Vacuna,
-    SolicitudAdopcion,
-    Notificacion,
-    Valoracion,
-    SeguimientoConfig,
-    SeguimientoSolicitud,
-    PerfilTutor,
-    PerfilAdoptante,
-)
+from . import models as m
+from . import permissions as p
+from . import serializers as s
+from .emails import send_email_adoptante_recordatorio
 
-from .serializers import (
-    RegistroUsuarioSerializer,
-    UsuarioSerializer,
-    EspecieSerializer,
-    RazaSerializer,
-    MascotaSerializer,
-    FotoMascotaSerializer,
-    HistorialMedicoSerializer,
-    CartillaMedicaSerializer,
-    VacunaSerializer,
-    SolicitudAdopcionSerializer,
-    SolicitudTutorEstadoSerializer,
-    NotificacionSerializer,
-    ValoracionSerializer,
-    SeguimientoSolicitudSerializer,
-    SeguimientoConfigSerializer,
-    MascotasTopRazaSerializer,
-    SolicitudesPorTutorSerializer,
-    SeguimientoCumplimientoResponseSerializer,
-    PerfilTutorListSerializer,
-    PerfilAdoptanteListSerializer,
-)
-
-from .permissions import (
-    is_admin,
-    is_tutor,
-    is_adoptante,
-    MascotaPermission,
-    FotoMascotaPermission,
-    CartillaMedicaPermission,
-    HistorialMedicoPermission,
-    VacunaPermission,
-    SolicitudAdopcionPermission,
-    NotificacionPermission,
-    ValoracionPermission,
-    IsTutor,
-    IsAdoptante,
-    IsTutorOrAdminReadOnly,
-    IsAdoptanteOrAdminReadOnly,
-)
-
-from .utils_seguimiento import next_date
-from .emails import send_email_adoptante_recordatorio, send_email_tutor_evidencia
-
-UserModel = get_user_model()
+logger = logging.getLogger(__name__)
+User = get_user_model()
 
 
-# ============================================================
-# HELPERS
-# ============================================================
-def filter_activo_if_exists(qs, activo=True):
-    """
-    Aplica filtro por 'activo' SOLO si existe el campo en el modelo.
-    Evita error SQL cuando la columna no existe en MySQL.
-    """
+def positive_param(request, name, default=None, maximum=2**63-1):
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default
     try:
-        return qs.filter(activo=activo)
-    except FieldError:
-        return qs
+        return serializers.IntegerField(min_value=1, max_value=maximum).run_validation(raw)
+    except ValidationError as exc:
+        raise ValidationError({name: exc.detail}) from exc
 
 
-# ============================================================
-# BASE VIEWSET
-# ============================================================
-class BaseViewSet(viewsets.ModelViewSet):
-    permission_classes = [permissions.IsAuthenticated]
+class OptionalPagination(PageNumberPagination):
+    page_size = 50
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if 'page' not in request.query_params and 'page_size' not in request.query_params:
+            return None
+        return super().paginate_queryset(queryset, request, view)
+
+
+class BaseViewSet(p.ScopedQuerysetMixin, viewsets.ModelViewSet):
+    pagination_class = OptionalPagination
+    permission_classes = [p.IsAdmin]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    ordering_fields = ["id"]
-    search_fields = ["id"]
-
-    def get_serializer_context(self):
-        ctx = super().get_serializer_context()
-        ctx["request"] = self.request
-        return ctx
-
-
-# ============================================================
-# REGISTRO (TUTOR/ADOPTANTE) - AllowAny
-# ============================================================
-class RegistroUsuarioViewSet(viewsets.GenericViewSet):
-    queryset = UserModel.objects.all()
-    serializer_class = RegistroUsuarioSerializer
-    permission_classes = [permissions.AllowAny]
-    parser_classes = [MultiPartParser, FormParser]
-
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data, context={"request": request})
-        serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        return Response(serializer.to_representation(user), status=status.HTTP_201_CREATED)
-
-
-# ============================================================
-# USUARIOS
-# - ADMIN: CRUD
-# - TUTOR/ADOPTANTE: solo ver/editar su propio usuario
-# ============================================================
-class UsuarioViewSet(BaseViewSet):
-    queryset = UserModel.objects.all().order_by("-id")
-    serializer_class = UsuarioSerializer
-    parser_classes = [JSONParser, MultiPartParser, FormParser]
-
-    search_fields = ["email", "nombres", "apellidos", "telefono"]
-    ordering_fields = ["id", "email", "rol", "is_active", "is_staff", "date_joined"]
+    ordering_fields = ('id',)
+    parser_classes = (JSONParser, MultiPartParser, FormParser)
+    query_filters = {}
 
     def get_queryset(self):
-        user = self.request.user
         qs = super().get_queryset()
-        if is_admin(user):
-            return qs
-        return qs.filter(id=user.id)
+        for param, field in self.query_filters.items():
+            value = positive_param(self.request, param)
+            if value is not None:
+                qs = qs.filter(**{field: value})
+        return qs
 
-    def create(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=status.HTTP_403_FORBIDDEN)
-        return super().create(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=status.HTTP_403_FORBIDDEN)
-        return super().destroy(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        obj = self.get_object()
-        if not is_admin(request.user) and obj.id != request.user.id:
-            return Response({"detail": "No autorizado."}, status=status.HTTP_403_FORBIDDEN)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        obj = self.get_object()
-        if not is_admin(request.user) and obj.id != request.user.id:
-            return Response({"detail": "No autorizado."}, status=status.HTTP_403_FORBIDDEN)
-        return super().partial_update(request, *args, **kwargs)
+    def perform_destroy(self, instance):
+        try:
+            with transaction.atomic():
+                instance.delete()
+        except (ProtectedError, IntegrityError, ModelValidationError) as exc:
+            raise ValidationError('No se puede eliminar un registro protegido o con dependencias.') from exc
 
 
-# ============================================================
-# ESPECIES / RAZAS
-# ADMIN: list/create/destroy (no update)
-# ============================================================
+class RegistroThrottle(SimpleRateThrottle):
+    scope = 'registro'
+    rate = '5/min'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {'scope': self.scope, 'ident': self.get_ident(request)}
+
+
+class RegistroUsuarioViewSet(mixins.CreateModelMixin, viewsets.GenericViewSet):
+    queryset = User.objects.none()
+    serializer_class = s.RegistroUsuarioSerializer
+    permission_classes = [permissions.AllowAny]
+    parser_classes = (MultiPartParser, FormParser)
+    throttle_classes = [RegistroThrottle]
+
+
+class UsuarioViewSet(BaseViewSet):
+    queryset = User.objects.select_related('perfil_tutor').order_by('-id')
+    serializer_class = s.UsuarioSerializer
+    permission_classes = [p.UsuarioPermission]
+    http_method_names = ['get', 'put', 'patch', 'head', 'options']
+    search_fields = ('email', 'nombres', 'apellidos', 'telefono')
+    ordering_fields = ('id', 'email', 'rol', 'is_active', 'date_joined')
+
+
 class EspecieViewSet(BaseViewSet):
-    queryset = Especie.objects.all().order_by("nombre")
-    serializer_class = EspecieSerializer
-    search_fields = ["nombre"]
-    ordering_fields = ["id", "nombre"]
-
-    def update(self, request, *args, **kwargs):
-        return Response({"detail": "No autorizado."}, status=403)
-
-    def partial_update(self, request, *args, **kwargs):
-        return Response({"detail": "No autorizado."}, status=403)
-
-    def create(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().create(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().destroy(request, *args, **kwargs)
+    queryset = m.Especie.objects.order_by('nombre', 'id')
+    serializer_class = s.EspecieSerializer
+    permission_classes = [p.EspeciePermission]
+    search_fields = ('nombre',)
+    ordering_fields = ('id', 'nombre')
 
 
 class RazaViewSet(BaseViewSet):
-    queryset = Raza.objects.select_related("especie").all().order_by("nombre")
-    serializer_class = RazaSerializer
-    search_fields = ["nombre", "especie__nombre"]
-    ordering_fields = ["id", "nombre", "especie__nombre"]
+    queryset = m.Raza.objects.select_related('especie').order_by('nombre', 'id')
+    serializer_class = s.RazaSerializer
+    permission_classes = [p.RazaPermission]
+    search_fields = ('nombre', 'especie__nombre')
+    ordering_fields = ('id', 'nombre', 'especie__nombre')
+    query_filters = {'especie_id': 'especie_id'}
 
-    def update(self, request, *args, **kwargs):
-        return Response({"detail": "No autorizado."}, status=403)
-
-    def partial_update(self, request, *args, **kwargs):
-        return Response({"detail": "No autorizado."}, status=403)
-
-    def create(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().create(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().destroy(request, *args, **kwargs)
-
-
-# ============================================================
-# MASCOTAS
-# - ADMIN: CRUD total
-# - TUTOR: SOLO lectura de sus mascotas
-# - ADOPTANTE: lectura (si lo usas) -> disponibles + con cartilla (+ activo si existe)
-# ============================================================
-from django.db.models import OuterRef, Exists
-from rest_framework.response import Response
 
 class MascotaViewSet(BaseViewSet):
-    queryset = (
-        Mascota.objects
-        .select_related("especie", "raza", "perfil_tutor", "perfil_tutor__user")
-        .all()
-        .order_by("-id")
-    )
-    serializer_class = MascotaSerializer
-    permission_classes = [MascotaPermission]
+    queryset = m.Mascota.objects.select_related('raza__especie', 'perfil_tutor__user').prefetch_related('fotos').order_by('-id')
+    serializer_class = s.MascotaSerializer
+    permission_classes = [p.MascotaPermission]
+    search_fields = ('nombre', 'descripcion', 'raza__nombre', 'raza__especie__nombre')
+    ordering_fields = ('id', 'nombre', 'fecha_registro', 'estado')
+    query_filters = {'raza_id': 'raza_id', 'especie_id': 'raza__especie_id'}
 
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-
-        cartilla_exists = CartillaMedica.objects.filter(mascota_id=OuterRef("pk"))
-        qs = qs.annotate(tiene_cartilla=Exists(cartilla_exists))
-
-        if is_admin(user):
-            return qs
-
-        if is_tutor(user):
-            perfil = getattr(user, "perfil_tutor", None)
-            if not perfil:
-                return qs.none()
-            return qs.filter(perfil_tutor_id=perfil.id)
-
-        if is_adoptante(user):
-            return qs.filter(estado="DISPONIBLE", activo=True, tiene_cartilla=True)
-
-        return qs.none()
-
-    def create(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().partial_update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return super().destroy(request, *args, **kwargs)
-    
-    # ============================================================
-# FOTOS MASCOTA (ViewSet)
-# REGLA FINAL:
-# - SOLO TUTOR puede crear/editar/eliminar
-# - ADMIN: solo lectura
-# - ADOPTANTE: solo lectura
-# ============================================================
-# ============================================================
-# FOTOS MASCOTA (ViewSet)
-# REGLA FINAL:
-# - SOLO TUTOR puede crear/editar/eliminar
-# - ADMIN: solo lectura
-# - ADOPTANTE: solo lectura
-# ============================================================
-from django.db.models import OuterRef, Exists
-from rest_framework import status
 
 class FotoMascotaViewSet(BaseViewSet):
-    queryset = (
-        FotoMascota.objects
-        .select_related("mascota", "mascota__perfil_tutor", "mascota__perfil_tutor__user")
-        .all()
-        .order_by("-id")
-    )
-    serializer_class = FotoMascotaSerializer
-    permission_classes = [FotoMascotaPermission]
-    parser_classes = [MultiPartParser, FormParser]
+    queryset = m.FotoMascota.objects.select_related('mascota__perfil_tutor').order_by('-fecha', '-id')
+    serializer_class = s.FotoMascotaSerializer
+    permission_classes = [p.FotoMascotaPermission]
+    query_filters = {'mascota_id': 'mascota_id'}
 
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-
-        # TUTOR: solo fotos de SUS mascotas
-        if is_tutor(user):
-            try:
-                return qs.filter(mascota__perfil_tutor_id=user.perfil_tutor.id)
-            except Exception:
-                return qs.none()
-
-        # ADOPTANTE: solo fotos de mascotas disponibles + con cartilla + activo
-        if is_adoptante(user):
-            cartilla_exists = CartillaMedica.objects.filter(mascota_id=OuterRef("mascota_id"))
-            qs = qs.annotate(tiene_cartilla=Exists(cartilla_exists)).filter(
-                mascota__estado="DISPONIBLE",
-                tiene_cartilla=True,
-            )
-            # por si algún día 'activo' no existiera, usa tu helper
-            qs = filter_activo_if_exists(qs, True)
-            return qs
-
-        # ADMIN: lectura total
-        if is_admin(user):
-            return qs
-
-        return qs.none()
-
-    def create(self, request, *args, **kwargs):
-        if not is_tutor(request.user):
-            return Response({"detail": "No autorizado. Solo TUTOR puede crear fotos."}, status=403)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        if not is_tutor(request.user):
-            return Response({"detail": "No autorizado. Solo TUTOR puede editar fotos."}, status=403)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        if not is_tutor(request.user):
-            return Response({"detail": "No autorizado. Solo TUTOR puede editar fotos."}, status=403)
-        return super().partial_update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_tutor(request.user):
-            return Response({"detail": "No autorizado. Solo TUTOR puede eliminar fotos."}, status=403)
-        return super().destroy(request, *args, **kwargs)
-from datetime import date
-from django.utils.dateparse import parse_date
-from rest_framework import permissions
-from rest_framework.parsers import MultiPartParser, FormParser
-from rest_framework.response import Response
-from rest_framework.views import APIView
-
-from .models import Mascota, FotoMascota
-from .permissions import is_tutor, is_admin, is_adoptante
+    def perform_destroy(self, instance):
+        # Mantener el objeto S3: su limpieza requiere verificar referencias y retención.
+        with transaction.atomic():
+            pet = m.Mascota.objects.select_for_update().get(pk=instance.mascota_id)
+            if pet.perfil_tutor_id != self.request.user.perfil_tutor.pk:
+                raise PermissionDenied('Mascota ajena.')
+            super().perform_destroy(instance)
 
 
 class FotoMascotaUploadView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-    parser_classes = [MultiPartParser, FormParser]
+    permission_classes = [p.IsTutor]
+    parser_classes = (MultiPartParser, FormParser)
 
     def post(self, request):
-        user = request.user
-
-        # ✅ SOLO TUTOR puede subir fotos
-        if not is_tutor(user):
-            return Response(
-                {"detail": "No autorizado. Solo TUTOR puede subir fotos de mascotas."},
-                status=403,
-            )
-
-        files = request.FILES.getlist("files")
-        mascota_id = request.data.get("mascota_id")
-
-        # fecha opcional (YYYY-MM-DD)
-        fecha_raw = request.data.get("fecha")
-        fecha = parse_date(fecha_raw) if fecha_raw else date.today()
-        if fecha_raw and not fecha:
-            return Response({"detail": "fecha inválida. Use YYYY-MM-DD."}, status=400)
-
-        if not mascota_id:
-            return Response({"detail": "mascota_id es obligatorio."}, status=400)
-        if not files:
-            return Response({"detail": "No se enviaron archivos."}, status=400)
-
-        try:
-            mascota = Mascota.objects.select_related("perfil_tutor").get(id=mascota_id)
-        except Mascota.DoesNotExist:
-            return Response({"detail": "Mascota no encontrada."}, status=404)
-
-        # ✅ TUTOR solo puede subir a SUS mascotas
-        try:
-            perfil_tutor_id = user.perfil_tutor.id
-        except Exception:
-            return Response({"detail": "El usuario no tiene perfil de tutor."}, status=403)
-
-        if mascota.perfil_tutor_id != perfil_tutor_id:
-            return Response({"detail": "No autorizado. Esa mascota no te pertenece."}, status=403)
-
-        # crear fotos
-        urls = []
-        for f in files:
-            foto = FotoMascota.objects.create(mascota=mascota, imagen=f, fecha=fecha)
-            urls.append(foto.imagen_url or "")
-
-        return Response(
-            {
-                "detail": "Fotos subidas correctamente.",
-                "mascota_id": mascota.id,
-                "fecha": str(fecha),
-                "urls": urls,
-            },
-            status=201,
-        )
+        files = request.FILES.getlist('files')
+        if not 1 <= len(files) <= 10:
+            raise ValidationError({'files': 'Envíe entre 1 y 10 fotografías.'})
+        payload = []
+        for file in files:
+            item = {'mascota_id': request.data.get('mascota_id'), 'imagen': file}
+            if request.data.get('fecha'):
+                item['fecha'] = request.data['fecha']
+            payload.append(item)
+        # Guardar cada hijo con SafeSaveMixin; la transacción agrupa las filas MySQL.
+        with transaction.atomic():
+            photos = [s.FotoMascotaSerializer(data=item, context={'request': request}) for item in payload]
+            for child in photos:
+                child.is_valid(raise_exception=True)
+            for child in photos:
+                child.save()
+            data = [child.data for child in photos]
+        return Response({'detail': 'Fotografías registradas.', 'mascota_id': data[0]['mascota_id'],
+                         'fecha': data[0]['fecha'], 'urls': [item['imagen_url'] for item in data]}, status=201)
 
 
-# ============================================================
-# HISTORIAL MÉDICO
-# - ADMIN: CRUD
-# - TUTOR: solo lectura de lo suyo
-# ============================================================
 class HistorialMedicoViewSet(BaseViewSet):
-    queryset = HistorialMedico.objects.all().order_by("id")
-    serializer_class = HistorialMedicoSerializer
-    permission_classes = [HistorialMedicoPermission]
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-
-        if is_admin(user):
-            return qs
-
-        if is_tutor(user):
-            # Si tu HistorialMedico tiene FK a Mascota (historial.mascota)
-            if hasattr(HistorialMedico, "mascota"):
-                return qs.filter(mascota__perfil_tutor_id=user.perfil_tutor.id)
-
-            # Fallback si se relaciona por cartillas
-            return qs.filter(cartillas__mascota__perfil_tutor_id=user.perfil_tutor.id).distinct()
-
-        return qs.none()
+    queryset = m.HistorialMedico.objects.select_related('cartilla__mascota__perfil_tutor').order_by('-id')
+    serializer_class = s.HistorialMedicoSerializer
+    permission_classes = [p.HistorialMedicoPermission]
+    http_method_names = ['get', 'head', 'options']
+    query_filters = {'mascota_id': 'cartilla__mascota_id', 'cartilla_medica_id': 'cartilla_id'}
 
 
-# ============================================================
-# CARTILLAS
-# - ADMIN: CRUD
-# - TUTOR: solo lectura de lo suyo
-# ============================================================
 class CartillaMedicaViewSet(BaseViewSet):
-    queryset = CartillaMedica.objects.select_related("mascota", "historial_medico").all().order_by("-id")
-    serializer_class = CartillaMedicaSerializer
-    permission_classes = [CartillaMedicaPermission]
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-
-        if is_admin(user):
-            return qs
-
-        if is_tutor(user):
-            qs = qs.filter(mascota__perfil_tutor_id=user.perfil_tutor.id)
-        else:
-            return qs.none()
-
-        mascota_id = self.request.query_params.get("mascota_id")
-        if mascota_id:
-            qs = qs.filter(mascota_id=mascota_id)
-
-        return qs
+    queryset = m.CartillaMedica.objects.select_related('mascota__perfil_tutor', 'historial').order_by('-id')
+    serializer_class = s.CartillaMedicaSerializer
+    permission_classes = [p.CartillaMedicaPermission]
+    query_filters = {'mascota_id': 'mascota_id'}
 
 
-# ============================================================
-# VACUNAS
-# - ADMIN: CRUD
-# - TUTOR: solo lectura de lo suyo
-# ============================================================
 class VacunaViewSet(BaseViewSet):
-    queryset = Vacuna.objects.select_related("cartilla_medica", "cartilla_medica__mascota").all().order_by("-id")
-    serializer_class = VacunaSerializer
-    permission_classes = [VacunaPermission]
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-
-        if is_admin(user):
-            return qs
-
-        if is_tutor(user):
-            qs = qs.filter(cartilla_medica__mascota__perfil_tutor_id=user.perfil_tutor.id)
-            cartilla_id = self.request.query_params.get("cartilla_medica_id")
-            if cartilla_id:
-                qs = qs.filter(cartilla_medica_id=cartilla_id)
-            return qs
-
-        return qs.none()
-
-
-# ============================================================
-# SOLICITUDES (manteniendo tu lógica)
-# ============================================================
-
-
-# ============================================================
-# NOTIFICACIONES
-# ============================================================
-class NotificacionViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = NotificacionSerializer
-    permission_classes = [IsAuthenticated, NotificacionPermission]
-
-    def get_queryset(self):
-        user = self.request.user
-        rol = getattr(user, "rol", None)
-
-        qs = Notificacion.objects.select_related(
-            "solicitud",
-            "perfil_tutor",
-            "perfil_tutor__user",
-        ).order_by("-creada_en")
-
-        if rol == "ADMIN":
-            return qs
-
-        if rol == "TUTOR":
-            try:
-                return qs.filter(perfil_tutor=user.perfil_tutor)
-            except Exception:
-                return Notificacion.objects.none()
-
-        return Notificacion.objects.none()
-
-
-# ============================================================
-# VALORACIONES
-# ============================================================
-class ValoracionViewSet(viewsets.ModelViewSet):
-    queryset = (
-        Valoracion.objects
-        .select_related("autor", "usuario")
-        .all()
-        .order_by("-creado_en")
-    )
-    serializer_class = ValoracionSerializer
-    permission_classes = [permissions.IsAuthenticated, ValoracionPermission]
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        usuario_id = self.request.query_params.get("usuario")
-        if usuario_id:
-            qs = qs.filter(usuario_id=usuario_id)
-        return qs
-
-    def create(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", "").upper() == "ADMIN":
-            raise MethodNotAllowed("POST", detail="ADMIN no puede registrar valoraciones.")
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", "").upper() == "ADMIN":
-            raise MethodNotAllowed("PUT", detail="ADMIN no puede modificar valoraciones.")
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", "").upper() == "ADMIN":
-            raise MethodNotAllowed("PATCH", detail="ADMIN no puede modificar valoraciones.")
-        return super().partial_update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", "").upper() == "ADMIN":
-            raise MethodNotAllowed("DELETE", detail="ADMIN no puede eliminar valoraciones.")
-        return super().destroy(request, *args, **kwargs)
-
-    def perform_create(self, serializer):
-        serializer.save(autor=self.request.user)
-
-    @action(detail=False, methods=["get"], url_path="ranking")
-    def ranking(self, request):
-        data = (
-            Valoracion.objects
-            .values("usuario")
-            .annotate(
-                promedio_puntuacion=Avg("puntuacion"),
-                total_valoraciones=Count("id"),
-            )
-            .order_by("-promedio_puntuacion")
-        )
-        return Response(list(data))
-
-
-# ============================================================
-# SEGUIMIENTOS (te mantengo lo tuyo)
-# ============================================================
-
-
-
-
-# ============================================================
-# BUSCADOR
-# ============================================================
-class BuscadorViewSet(viewsets.ViewSet):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def list(self, request):
-        q = (request.query_params.get("q") or "").strip()
-        user = request.user
-
-        qs = Mascota.objects.select_related("especie", "raza", "perfil_tutor").all()
-
-        cartilla_exists = CartillaMedica.objects.filter(mascota_id=OuterRef("pk"))
-        qs = qs.annotate(tiene_cartilla=Exists(cartilla_exists))
-
-        if is_adoptante(user):
-            qs = qs.filter(estado="DISPONIBLE", tiene_cartilla=True)
-            qs = filter_activo_if_exists(qs, True)
-        elif is_tutor(user):
-            qs = qs.filter(perfil_tutor_id=user.perfil_tutor.id)
-        elif is_admin(user):
-            pass
-        else:
-            return Response([], status=200)
-
-        if q:
-            qs = qs.filter(
-                Q(nombre__icontains=q)
-                | Q(descripcion__icontains=q)
-                | Q(especie__nombre__icontains=q)
-                | Q(raza__nombre__icontains=q)
-            )
-
-        data = MascotaSerializer(qs[:50], many=True, context={"request": request}).data
-        return Response(data)
-
-
-# ============================================================
-# LISTAS DE PERFILES
-# ============================================================
-class PerfilTutorViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = PerfilTutorListSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        return PerfilTutor.objects.select_related("user").all().order_by("-id")
-
-
-class PerfilAdoptanteViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = PerfilAdoptanteListSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        return PerfilAdoptante.objects.select_related("user").all().order_by("-id")
-
-
-# ============================================================
-# ADMIN STATS (solo admin)
-# ============================================================
-class AdminStatsViewSet(viewsets.ViewSet):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def _only_admin(self, request):
-        if not is_admin(request.user):
-            return Response({"detail": "No autorizado."}, status=403)
-        return None
-
-    @action(detail=False, methods=["get"], url_path="mascotas-disponibles-top-razas")
-    def mascotas_disponibles_top_razas(self, request):
-        deny = self._only_admin(request)
-        if deny:
-            return deny
-
-        top = int(request.query_params.get("top", 10))
-
-        cartilla_exists = CartillaMedica.objects.filter(mascota_id=OuterRef("pk"))
-
-        base = (
-            Mascota.objects
-            .annotate(tiene_cartilla=Exists(cartilla_exists))
-            .filter(estado="DISPONIBLE", tiene_cartilla=True)
-        )
-        base = filter_activo_if_exists(base, True)
-
-        qs = (
-            base.values("especie__nombre", "raza__nombre")
-            .annotate(total=Count("id"))
-            .order_by("-total")[:top]
-        )
-
-        serializer = MascotasTopRazaSerializer(qs, many=True)
-        return Response(serializer.data)
-
-    @action(detail=False, methods=["get"], url_path="solicitudes-por-tutor")
-    def solicitudes_por_tutor(self, request):
-        deny = self._only_admin(request)
-        if deny:
-            return deny
-
-        qs = (
-            SolicitudAdopcion.objects
-            .values(
-                "mascota__perfil_tutor_id",
-                "mascota__perfil_tutor__user__email",
-                "mascota__perfil_tutor__user__nombres",
-                "mascota__perfil_tutor__user__apellidos",
-            )
-            .annotate(
-                total=Count("id"),
-                aprobadas=Count("id", filter=Q(estado="APROBADA")),
-                rechazadas=Count("id", filter=Q(estado="RECHAZADA")),
-                pendientes=Count("id", filter=Q(estado="PENDIENTE")),
-            )
-            .order_by("-total")
-        )
-
-        data = []
-        for r in qs:
-            total = r["total"] or 0
-            r["tasa_aprobacion"] = (r["aprobadas"] / total) if total else 0
-            r["tasa_rechazo"] = (r["rechazadas"] / total) if total else 0
-            data.append(r)
-
-        serializer = SolicitudesPorTutorSerializer(data, many=True)
-        return Response(serializer.data)
-
-    @action(detail=False, methods=["get"], url_path="seguimientos-cumplimiento")
-    def seguimientos_cumplimiento(self, request):
-        deny = self._only_admin(request)
-        if deny:
-            return deny
-
-        freq_days = {
-            "DIARIO": 1,
-            "SEMANAL": 7,
-            "QUINCENAL": 15,
-            "MENSUAL": 30,
-            "TRIMESTRAL": 90,
-        }
-
-        configs = (
-            SeguimientoConfig.objects
-            .select_related(
-                "solicitud",
-                "solicitud__mascota",
-                "solicitud__perfil_adoptante__user",
-                "solicitud__mascota__perfil_tutor__user",
-            )
-            .filter(activo=True, inicio__isnull=False, solicitud__estado="APROBADA")
-        )
-
-        hoy = timezone.now().date()
-
-        al_dia = 0
-        atrasados = 0
-        sin_frecuencia = 0
-        detalle = []
-
-        for cfg in configs:
-            frec = (cfg.frecuencia or "").upper()
-            if frec not in freq_days:
-                sin_frecuencia += 1
-                continue
-
-            dias = freq_days[frec]
-            limite = hoy - timedelta(days=dias)
-
-            last_ev = (
-                SeguimientoSolicitud.objects
-                .filter(solicitud_id=cfg.solicitud_id)
-                .order_by("-fecha")
-                .values_list("fecha", flat=True)
-                .first()
-            )
-
-            ok = bool(last_ev and last_ev >= limite)
-
-            if ok:
-                al_dia += 1
-            else:
-                atrasados += 1
-
-            detalle.append({
-                "solicitud_id": cfg.solicitud_id,
-                "mascota": cfg.solicitud.mascota.nombre,
-                "tutor": f"{cfg.solicitud.mascota.perfil_tutor.user.nombres} {cfg.solicitud.mascota.perfil_tutor.user.apellidos}",
-                "adoptante": f"{cfg.solicitud.perfil_adoptante.user.nombres} {cfg.solicitud.perfil_adoptante.user.apellidos}",
-                "frecuencia": cfg.frecuencia,
-                "ultimo_envio": str(last_ev) if last_ev else None,
-                "estado": "AL_DIA" if ok else "ATRASADO",
-            })
-
-        response_data = {
-            "resumen": {"al_dia": al_dia, "atrasados": atrasados, "sin_frecuencia": sin_frecuencia},
-            "detalle": detalle,
-        }
-
-        serializer = SeguimientoCumplimientoResponseSerializer(response_data)
-        return Response(serializer.data)
-    
-
-    from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
-
-class SolicitudAdopcionViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated, SolicitudAdopcionPermission]
-
-    def get_queryset(self):
-        user = self.request.user
-        rol = getattr(user, "rol", None)
-
-        qs = SolicitudAdopcion.objects.select_related(
-            "mascota",
-            "mascota__perfil_tutor",
-            "mascota__perfil_tutor__user",
-            "perfil_adoptante",
-            "perfil_adoptante__user",
-        ).order_by("-created_at")
-
-        if rol == "ADOPTANTE":
-            try:
-                perfil = user.perfil_adoptante
-            except Exception:
-                return SolicitudAdopcion.objects.none()
-            return qs.filter(perfil_adoptante=perfil)
-
-        if rol == "TUTOR":
-            try:
-                perfil_tutor = user.perfil_tutor
-            except Exception:
-                return SolicitudAdopcion.objects.none()
-            return qs.filter(mascota__perfil_tutor=perfil_tutor)
-
-        if rol == "ADMIN":
-            return qs
-
-        return SolicitudAdopcion.objects.none()
+    queryset = m.Vacuna.objects.order_by('nombre', 'id')
+    serializer_class = s.VacunaSerializer
+    permission_classes = [p.VacunaPermission]
+    search_fields = ('nombre',)
+
+
+class EsquemaVacunacionViewSet(BaseViewSet):
+    queryset = m.EsquemaVacunacion.objects.select_related('especie').order_by('id')
+    serializer_class = s.EsquemaVacunacionSerializer
+    permission_classes = [p.EsquemaVacunacionPermission]
+    search_fields = ('nombre',)
+    query_filters = {'especie_id': 'especie_id'}
+
+
+class DetalleEsquemaViewSet(BaseViewSet):
+    queryset = m.DetalleEsquema.objects.select_related('esquema_vacunacion', 'vacuna').order_by('id')
+    serializer_class = s.DetalleEsquemaSerializer
+    permission_classes = [p.DetalleEsquemaPermission]
+    query_filters = {'esquema_vacunacion_id': 'esquema_vacunacion_id'}
+
+
+class EsquemaMascotaViewSet(BaseViewSet):
+    queryset = m.EsquemaMascota.objects.select_related('mascota__perfil_tutor', 'esquema_vacunacion').order_by('-id')
+    serializer_class = s.EsquemaMascotaSerializer
+    permission_classes = [p.EsquemaMascotaPermission]
+    query_filters = {'mascota_id': 'mascota_id'}
+
+
+class HistorialVacunacionViewSet(BaseViewSet):
+    queryset = m.HistorialVacunacion.objects.select_related('mascota__perfil_tutor', 'vacuna', 'esquema_mascota', 'detalle_esquema').order_by('-fecha_aplicacion', '-id')
+    serializer_class = s.HistorialVacunacionSerializer
+    permission_classes = [p.HistorialVacunacionPermission]
+    query_filters = {'mascota_id': 'mascota_id', 'cartilla_medica_id': 'mascota__cartilla__id'}
+
+
+class SolicitudAdopcionViewSet(BaseViewSet):
+    queryset = m.SolicitudAdopcion.objects.select_related('mascota__perfil_tutor__user', 'perfil_adoptante__user').order_by('-created_at', '-id')
+    serializer_class = s.SolicitudAdopcionSerializer
+    permission_classes = [p.SolicitudAdopcionPermission]
+    query_filters = {'mascota_id': 'mascota_id'}
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
 
     def get_serializer_class(self):
-        if self.action in ["update", "partial_update"] and getattr(self.request.user, "rol", None) == "TUTOR":
-            return SolicitudTutorEstadoSerializer
-        return SolicitudAdopcionSerializer
-
-    def create(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", None) != "ADOPTANTE":
-            raise PermissionDenied("Solo un adoptante puede crear solicitudes.")
-        return super().create(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if getattr(request.user, "rol", None) != "ADOPTANTE":
-            raise PermissionDenied("Solo un adoptante puede eliminar solicitudes.")
-
-        instance = self.get_object()
-
-        if instance.perfil_adoptante.user_id != request.user.id:
-            raise PermissionDenied("Solo puedes eliminar tu propia solicitud.")
-
-        if instance.estado != "PENDIENTE":
-            raise PermissionDenied("Solo puedes eliminar solicitudes en estado PENDIENTE.")
-
-        return super().destroy(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        rol = getattr(request.user, "rol", None)
-        instance = self.get_object()
-
-        if rol == "TUTOR":
-            if instance.mascota.perfil_tutor.user_id != request.user.id:
-                raise PermissionDenied("No puedes modificar solicitudes de mascotas que no son tuyas.")
-            return super().update(request, *args, **kwargs)
-
-        if rol == "ADOPTANTE":
-            raise PermissionDenied("El adoptante no puede modificar la solicitud.")
-
-        if rol == "ADMIN":
-            # 🔒 Admin solo lectura -> lo bloqueará el Permission, pero por si acaso:
-            raise PermissionDenied("ADMIN solo lectura.")
-
-        raise PermissionDenied("No autorizado.")
-    
-
-class TutorSolicitudSeguimientoViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = SolicitudAdopcionSerializer
-    permission_classes = [permissions.IsAuthenticated, IsTutorOrAdminReadOnly]
-
-    def get_queryset(self):
-        qs = (
-            SolicitudAdopcion.objects.select_related(
-                "mascota",
-                "perfil_adoptante__user",
-                "mascota__perfil_tutor__user",
-            )
-            .filter(estado="APROBADA")
-            .order_by("-updated_at")
-        )
-
-        if is_admin(self.request.user):
-            return qs
-
-        perfil_tutor = self.request.user.perfil_tutor
-        return qs.filter(mascota__perfil_tutor=perfil_tutor)
-    
+        if self.action in ('update', 'partial_update'):
+            return s.SolicitudTutorEstadoSerializer
+        return super().get_serializer_class()
 
 
+class TutorSolicitudSeguimientoViewSet(SolicitudAdopcionViewSet):
+    http_method_names = ['get', 'head', 'options']
+    permission_classes = [p.IsTutorOrAdminReadOnly]
+    queryset = SolicitudAdopcionViewSet.queryset.filter(estado='APROBADA')
 
-class SeguimientoConfigViewSet(viewsets.ModelViewSet):
-    serializer_class = SeguimientoConfigSerializer
-    permission_classes = [
-        permissions.IsAuthenticated,
-        IsTutorOrAdminReadOnly,
-    ]
 
-    # ============================================================
-    # CONSULTAR CONFIGURACIONES DE SEGUIMIENTO
-    # ADMIN: consulta todas
-    # TUTOR: consulta solamente las de sus mascotas
-    # ============================================================
-    def get_queryset(self):
-        qs = (
-            SeguimientoConfig.objects.select_related(
-                "solicitud",
-                "solicitud__mascota",
-                "solicitud__perfil_adoptante__user",
-                "solicitud__mascota__perfil_tutor__user",
-            )
-            .filter(solicitud__estado="APROBADA")
-            .order_by("-actualizado_en")
-        )
+class NotificacionViewSet(BaseViewSet):
+    queryset = m.Notificacion.objects.order_by('-creada_en', '-id')
+    serializer_class = s.NotificacionSerializer
+    permission_classes = [p.NotificacionPermission]
+    http_method_names = ['get', 'head', 'options']
 
-        if is_admin(self.request.user):
-            return qs
 
-        if is_tutor(self.request.user):
-            return qs.filter(
-                solicitud__mascota__perfil_tutor=(
-                    self.request.user.perfil_tutor
-                )
-            )
+class ValoracionViewSet(BaseViewSet):
+    queryset = m.Valoracion.objects.select_related('autor', 'usuario').order_by('-creado_en', '-id')
+    serializer_class = s.ValoracionSerializer
+    permission_classes = [p.ValoracionPermission]
+    query_filters = {'usuario': 'usuario_id'}
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
 
-        return qs.none()
+    @action(detail=False, methods=['get'])
+    def ranking(self, request):
+        return Response(list(self.get_queryset().order_by().values('usuario').annotate(
+            promedio_puntuacion=Avg('puntuacion'), total_valoraciones=Count('id')
+        ).order_by('-promedio_puntuacion', 'usuario')))
 
-    # ============================================================
-    # BLOQUEAR EDICIÓN DE CONFIGURACIONES
-    # ============================================================
-    def update(self, request, *args, **kwargs):
-        raise MethodNotAllowed(
-            "PUT",
-            detail="No se puede modificar una configuración existente."
-        )
 
-    def partial_update(self, request, *args, **kwargs):
-        raise MethodNotAllowed(
-            "PATCH",
-            detail="No se puede modificar una configuración existente."
-        )
+class SeguimientoConfigViewSet(BaseViewSet):
+    queryset = m.SeguimientoConfig.objects.select_related('solicitud__mascota__perfil_tutor__user', 'solicitud__perfil_adoptante__user', 'perfil_tutor').order_by('-id')
+    serializer_class = s.SeguimientoConfigSerializer
+    permission_classes = [p.SeguimientoConfigPermission]
+    query_filters = {'solicitud': 'solicitud_id'}
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
 
-    # ============================================================
-    # CREAR CONFIGURACIÓN DE SEGUIMIENTO
-    # SOLO TUTOR DE LA MASCOTA
-    # ============================================================
-    def create(self, request, *args, **kwargs):
+    def get_serializer_class(self):
+        return s.SeguimientoInicioSerializer if self.action == 'iniciar' else super().get_serializer_class()
 
-        if not is_tutor(request.user):
-            raise PermissionDenied(
-                "Solo un tutor puede configurar seguimientos."
-            )
-
-        solicitud_id = request.data.get("solicitud")
-
-        if not solicitud_id:
-            return Response(
-                {"detail": "El campo solicitud es obligatorio."},
-                status=400
-            )
-
-        try:
-            sol = SolicitudAdopcion.objects.select_related(
-                "mascota__perfil_tutor"
-            ).get(id=solicitud_id)
-
-        except SolicitudAdopcion.DoesNotExist:
-            return Response(
-                {"detail": "Solicitud no encontrada."},
-                status=404
-            )
-
-        if sol.estado != "APROBADA":
-            return Response(
-                {
-                    "detail": (
-                        "Solo se puede configurar seguimiento "
-                        "para solicitudes aprobadas."
-                    )
-                },
-                status=400
-            )
-
-        if sol.mascota.perfil_tutor_id != request.user.perfil_tutor.id:
-            raise PermissionDenied(
-                "No puedes configurar el seguimiento "
-                "de una mascota que no te pertenece."
-            )
-
-        if SeguimientoConfig.objects.filter(solicitud=sol).exists():
-            return Response(
-                {
-                    "detail": (
-                        "Ya existe una configuración "
-                        "para esta solicitud."
-                    )
-                },
-                status=400
-            )
-
-        return super().create(request, *args, **kwargs)
-
-    # ============================================================
-    # INICIAR SEGUIMIENTO
-    # SOLO TUTOR
-    # ============================================================
-    @action(detail=True, methods=["post"], url_path="iniciar")
+    @action(detail=True, methods=['post'], url_path='iniciar')
     def iniciar(self, request, pk=None):
+        serializer = self.get_serializer(self.get_object(), data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        cfg = serializer.save()
+        sent = email_result(send_email_adoptante_recordatorio, cfg, titulo_extra='Seguimiento iniciado')
+        return Response({'detail': 'Seguimiento iniciado.', 'correo_enviado': sent,
+                         'config': s.SeguimientoConfigSerializer(cfg, context=self.get_serializer_context()).data})
 
-        import logging
-        logger = logging.getLogger(__name__)
-
-        if not is_tutor(request.user):
-            raise PermissionDenied(
-                "Solo un tutor puede iniciar seguimientos."
-            )
-
-        cfg = self.get_object()
-        sol = cfg.solicitud
-
-        if sol.estado != "APROBADA":
-            return Response(
-                {
-                    "detail": (
-                        "Solo se puede iniciar seguimiento "
-                        "para solicitudes aprobadas."
-                    )
-                },
-                status=400
-            )
-
-        hoy = timezone.now().date()
-
-        cfg.activo = True
-        cfg.inicio = hoy
-
-        if (cfg.modo or "").upper() == "AUTO":
-            cfg.proximo_envio = hoy
-        else:
-            cfg.proximo_envio = None
-
-        cfg.save()
-
-        # --------------------------------------------------------
-        # REGISTRAR NOTIFICACIÓN INTERNA
-        # --------------------------------------------------------
-        try:
-            Notificacion.objects.create(
-                solicitud=sol,
-                perfil_tutor=request.user.perfil_tutor,
-                tipo="SEGUIMIENTO_INICIADO",
-                titulo=(
-                    f"Seguimiento iniciado ({sol.mascota.nombre})"
-                ),
-                cuerpo=f"Se inició seguimiento el {hoy}.",
-            )
-
-        except Exception:
-            logger.exception(
-                "No se pudo registrar la notificación "
-                "del seguimiento %s",
-                cfg.pk
-            )
-
-        # --------------------------------------------------------
-        # NOTIFICAR AL ADOPTANTE POR GMAIL
-        # El seguimiento permanece iniciado aunque falle Gmail.
-        # Pero NO se anuncia que el correo fue enviado.
-        # --------------------------------------------------------
-        correo_enviado = False
-
-        try:
-            correo_enviado = (
-                send_email_adoptante_recordatorio(
-                    cfg,
-                    titulo_extra="Seguimiento iniciado"
-                ) is True
-            )
-
-            if not correo_enviado:
-                logger.error(
-                    "Gmail no confirmó el correo de inicio "
-                    "del seguimiento %s",
-                    cfg.pk
-                )
-
-        except Exception:
-            logger.exception(
-                "Error enviando correo de inicio "
-                "del seguimiento %s",
-                cfg.pk
-            )
-
-        return Response(
-            {
-                "detail": (
-                    "Seguimiento iniciado y Gmail aceptó "
-                    "la notificación."
-                    if correo_enviado
-                    else
-                    "Seguimiento iniciado correctamente, "
-                    "pero no se pudo confirmar el envío "
-                    "del correo al adoptante."
-                ),
-                "correo_enviado": correo_enviado,
-                "config": SeguimientoConfigSerializer(
-                    cfg,
-                    context={"request": request}
-                ).data,
-            },
-            status=200
-        )
-
-    # ============================================================
-    # SOLICITAR EVIDENCIAS AL ADOPTANTE
-    # SOLO TUTOR
-    # ============================================================
-    @action(
-        detail=True,
-        methods=["post"],
-        url_path="recordatorio-manual"
-    )
+    @action(detail=True, methods=['post'], url_path='recordatorio-manual')
     def recordatorio_manual(self, request, pk=None):
+        with transaction.atomic():
+            cfg = m.SeguimientoConfig.objects.select_for_update().get(pk=self.get_object().pk)
+            self.check_object_permissions(request, cfg)
+            if not cfg.activo or not cfg.inicio or cfg.vencido() or cfg.solicitud.estado != 'APROBADA':
+                raise ValidationError('El seguimiento no está vigente.')
+            if not cfg.solicitud.perfil_adoptante.user.is_active:
+                raise ValidationError('El adoptante está desactivado.')
+            # Una solicitud manual diaria por configuración; evita duplicar correo por reintentos.
+            day = timezone.localdate()
+            start = timezone.make_aware(datetime.combine(day, time.min))
+            end = timezone.make_aware(datetime.combine(day + timedelta(days=1), time.min))
+            if m.Notificacion.objects.filter(seguimiento=cfg, tipo='RECORDATORIO_MANUAL',
+                                            creada_en__gte=start, creada_en__lt=end).exists():
+                raise ValidationError('Ya se envió una notificación manual hoy.')
+            sent = email_result(send_email_adoptante_recordatorio, cfg, titulo_extra='Solicitud de evidencias')
+            if sent:
+                m.Notificacion.objects.create(usuario_id=cfg.solicitud.perfil_adoptante.user_id,
+                    seguimiento=cfg, solicitud=cfg.solicitud, tipo='RECORDATORIO_MANUAL',
+                    titulo='Solicitud de evidencias', cuerpo='Notificación aceptada por SMTP.')
+        return Response({'detail': 'Notificación aceptada por SMTP.' if sent else 'SMTP no confirmó el envío.',
+                         'correo_enviado': sent}, status=200 if sent else 502)
 
-        import logging
-        logger = logging.getLogger(__name__)
 
-        if not is_tutor(request.user):
-            raise PermissionDenied(
-                "Solo un tutor puede solicitar evidencias."
-            )
+class AdoptanteSeguimientosViewSet(SeguimientoConfigViewSet):
+    http_method_names = ['get', 'head', 'options']
+    permission_classes = [p.IsAdoptanteOrAdminReadOnly]
 
-        # Comprueba que el seguimiento corresponde
-        # a una mascota del tutor autenticado.
-        cfg = self.get_object()
 
-        if cfg.solicitud.estado != "APROBADA":
-            return Response(
-                {
-                    "detail": (
-                        "No se pueden solicitar evidencias "
-                        "de una adopción no aprobada."
-                    )
-                },
-                status=400
-            )
+class EvidenciasViewSet(BaseViewSet):
+    queryset = m.SeguimientoSolicitud.objects.select_related('seguimiento__solicitud__mascota__perfil_tutor__user', 'seguimiento__solicitud__perfil_adoptante__user').order_by('-fecha', '-id')
+    serializer_class = s.SeguimientoSolicitudSerializer
+    permission_classes = [p.SeguimientoSolicitudPermission]
+    http_method_names = ['get', 'post', 'head', 'options']
+    query_filters = {'solicitud': 'seguimiento__solicitud_id', 'seguimiento': 'seguimiento_id'}
 
-        if not cfg.activo:
-            return Response(
-                {
-                    "detail": "El seguimiento está inactivo."
-                },
-                status=400
-            )
+def email_result(sender, *args, **kwargs):
+    try:
+        return sender(*args, **kwargs) is True
+    except Exception as exc:
+        logger.error('Fallo del servicio de correo de seguimiento (%s).', type(exc).__name__)
+        return False
 
-        if not cfg.inicio:
-            return Response(
-                {
-                    "detail": (
-                        "Debes iniciar el seguimiento "
-                        "antes de solicitar evidencias."
-                    )
-                },
-                status=400
-            )
 
-        # --------------------------------------------------------
-        # VERIFICAR DESTINATARIO
-        # --------------------------------------------------------
-        adoptante = cfg.solicitud.perfil_adoptante.user
+class BuscadorViewSet(MascotaViewSet):
+    http_method_names = ['get', 'head', 'options']
 
-        adoptante_email = (
-            adoptante.email or ""
-        ).strip()
+    def list(self, request, *args, **kwargs):
+        q = request.query_params.get('q', '').strip()
+        if len(q) > 100:
+            raise ValidationError({'q': 'Máximo 100 caracteres.'})
+        qs = self.get_queryset()
+        if q:
+            qs = qs.filter(Q(nombre__icontains=q) | Q(descripcion__icontains=q) |
+                           Q(raza__nombre__icontains=q) | Q(raza__especie__nombre__icontains=q))
+        return Response(self.get_serializer(qs[:50], many=True).data)
 
-        if not adoptante_email:
-            return Response(
-                {
-                    "detail": (
-                        "No se puede enviar el recordatorio: "
-                        "el adoptante no tiene correo registrado."
-                    )
-                },
-                status=400
-            )
 
-        # --------------------------------------------------------
-        # ENVIAR CORREO REAL POR GMAIL API
-        # --------------------------------------------------------
+class AdministradorViewSet(BaseViewSet):
+    queryset = m.Administrador.objects.select_related('user').order_by('id')
+    serializer_class = s.AdministradorSerializer
+    permission_classes = [p.AdministradorPermission]
+
+
+class PerfilTutorViewSet(BaseViewSet):
+    queryset = m.PerfilTutor.objects.select_related('user').order_by('-id')
+    permission_classes = [p.PerfilTutorPermission]
+
+    def get_serializer_class(self):
+        return s.PerfilTutorListSerializer if self.action in ('list', 'retrieve') else s.PerfilTutorSerializer
+
+
+class PerfilAdoptanteViewSet(BaseViewSet):
+    queryset = m.PerfilAdoptante.objects.select_related('user').order_by('-id')
+    permission_classes = [p.PerfilAdoptantePermission]
+    search_fields = ('user__nombres', 'user__apellidos', 'user__email')
+
+    def get_serializer_class(self):
+        return s.PerfilAdoptanteListSerializer if self.action in ('list', 'buscar') else s.PerfilAdoptanteSerializer
+
+    @action(detail=False, methods=['get'])
+    def buscar(self, request):
+        return self.list(request)
+
+
+class AdminStatsViewSet(viewsets.ViewSet):
+    permission_classes = [p.ReportePermission]
+
+    @action(detail=False, methods=['get'], url_path='mascotas-disponibles-top-razas')
+    def mascotas_disponibles_top_razas(self, request):
+        top = positive_param(request, 'top', 10, 100)
+        rows = m.Mascota.objects.filter(estado='DISPONIBLE', cartilla__isnull=False).order_by().values(
+            'raza__especie__nombre', 'raza__nombre').annotate(total=Count('id')).order_by('-total', 'raza__nombre')[:top]
+        data = [{'especie__nombre': r['raza__especie__nombre'], 'raza__nombre': r['raza__nombre'], 'total': r['total']} for r in rows]
+        return Response(s.MascotasTopRazaSerializer(data, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='solicitudes-por-tutor')
+    def solicitudes_por_tutor(self, request):
+        rows = m.SolicitudAdopcion.objects.order_by().values('mascota__perfil_tutor_id',
+            'mascota__perfil_tutor__user__email', 'mascota__perfil_tutor__user__nombres',
+            'mascota__perfil_tutor__user__apellidos').annotate(total=Count('id'),
+            aprobadas=Count('id', filter=Q(estado='APROBADA')), rechazadas=Count('id', filter=Q(estado='RECHAZADA')),
+            pendientes=Count('id', filter=Q(estado='PENDIENTE'))).order_by('-total')
+        data = []
+        for row in rows:
+            row['tasa_aprobacion'] = row['aprobadas']/row['total']
+            row['tasa_rechazo'] = row['rechazadas']/row['total']
+            data.append(row)
+        return Response(s.SolicitudesPorTutorSerializer(data, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='seguimientos-cumplimiento')
+    def seguimientos_cumplimiento(self, request):
+        today = timezone.localdate()
+        configs = SeguimientoConfigViewSet.queryset.filter(activo=True, inicio__gt=today-timedelta(days=365), inicio__lte=today,
+            solicitud__estado='APROBADA').annotate(ultima_evidencia=Max('evidencias__fecha'))
+        summary = {'al_dia': 0, 'atrasados': 0, 'sin_frecuencia': 0}
+        detail = []
+        for cfg in configs:
+            if cfg.modo != 'AUTO' or cfg.frecuencia not in (15, 30, 90):
+                summary['sin_frecuencia'] += 1
+                continue
+            last = timezone.localtime(cfg.ultima_evidencia).date() if cfg.ultima_evidencia else None
+            due = (last or cfg.inicio) + timedelta(days=cfg.frecuencia)
+            ok = today <= due
+            summary['al_dia' if ok else 'atrasados'] += 1
+            sol = cfg.solicitud
+            tutor, adoptante = sol.mascota.perfil_tutor.user, sol.perfil_adoptante.user
+            detail.append({'solicitud_id': sol.pk, 'mascota': sol.mascota.nombre,
+                'tutor': f'{tutor.nombres} {tutor.apellidos}', 'adoptante': f'{adoptante.nombres} {adoptante.apellidos}',
+                'frecuencia': {15:'QUINCENAL',30:'MENSUAL',90:'TRIMESTRAL'}[cfg.frecuencia],
+                'ultimo_envio': last.isoformat() if last else None, 'estado': 'AL_DIA' if ok else 'ATRASADO'})
+        return Response(s.SeguimientoCumplimientoResponseSerializer({'resumen': summary, 'detalle': detail}).data)
+
+
+class NotificacionesAutomaticasView(APIView):
+    """Entrada exclusiva del programador externo; no utiliza JWT de usuarios."""
+    authentication_classes = ()
+    permission_classes = ()
+    parser_classes = ()
+    http_method_names = ['post']
+
+    def post(self, request):
+        expected = getattr(settings, 'SNOUTY_CRON_TOKEN', '')
+        supplied = request.headers.get('Authorization', '')
+        if (not request.is_secure() or not isinstance(expected, str)
+                or len(expected) < 64 or len(supplied) > 256
+                or not secrets.compare_digest(supplied.encode('utf-8'),
+                                               ('Bearer ' + expected).encode('utf-8'))):
+            return Response({'detail': 'No autorizado.'}, status=403,
+                            headers={'Cache-Control': 'no-store'})
+        from .tasks import enviar_notificaciones_seguimiento
         try:
-            resultado = send_email_adoptante_recordatorio(
-                cfg,
-                titulo_extra="Solicitud de evidencias"
-            )
-
-            # gmail_sender.py devuelve True solamente
-            # cuando Gmail acepta el envío.
-            if resultado is not True:
-
-                logger.error(
-                    "Gmail no confirmó la solicitud "
-                    "de evidencias. Seguimiento ID: %s",
-                    cfg.pk
-                )
-
-                return Response(
-                    {
-                        "detail": (
-                            "No se pudo confirmar el envío "
-                            "del correo al adoptante."
-                        ),
-                        "correo_enviado": False,
-                    },
-                    status=502
-                )
-
-            logger.info(
-                "Gmail aceptó la solicitud de evidencias "
-                "del seguimiento %s",
-                cfg.pk
-            )
-
-            return Response(
-                {
-                    "detail": (
-                        "Gmail aceptó el correo de solicitud "
-                        "de evidencias para el adoptante."
-                    ),
-                    "correo_enviado": True,
-                },
-                status=200
-            )
-
-        except Exception:
-
-            logger.exception(
-                "Error enviando solicitud de evidencias "
-                "del seguimiento %s",
-                cfg.pk
-            )
-
-            return Response(
-                {
-                    "detail": (
-                        "No se pudo enviar el correo al adoptante. "
-                        "Revisa los registros del backend en Render."
-                    ),
-                    "correo_enviado": False,
-                },
-                status=502
-            )
-
-class AdoptanteSeguimientosViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = SeguimientoConfigSerializer
-    permission_classes = [permissions.IsAuthenticated, IsAdoptanteOrAdminReadOnly]
-
-    def get_queryset(self):
-        qs = (
-            SeguimientoConfig.objects.select_related(
-                "solicitud",
-                "solicitud__mascota",
-                "solicitud__perfil_adoptante__user",
-                "solicitud__mascota__perfil_tutor__user",
-            )
-            .filter(
-                solicitud__estado="APROBADA",
-                activo=True,
-                inicio__isnull=False,
-            )
-            .order_by("-inicio")
-        )
-
-        if is_admin(self.request.user):
-            return qs
-
-        perfil_adoptante = self.request.user.perfil_adoptante
-        return qs.filter(
-            solicitud__perfil_adoptante=perfil_adoptante,
-        )
-    
-
-class EvidenciasViewSet(viewsets.ModelViewSet):
-
-    serializer_class = SeguimientoSolicitudSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        qs = (
-            SeguimientoSolicitud.objects.select_related(
-                "solicitud",
-                "solicitud__mascota",
-                "solicitud__mascota__perfil_tutor__user",
-                "solicitud__perfil_adoptante__user",
-            )
-            .order_by("-fecha")
-        )
-
-        user = self.request.user
-
-        if is_admin(user):
-            return qs
-
-        if is_tutor(user):
-            return qs.filter(
-                solicitud__mascota__perfil_tutor=user.perfil_tutor
-            )
-
-        if is_adoptante(user):
-            return qs.filter(
-                solicitud__perfil_adoptante=user.perfil_adoptante
-            )
-
-        return qs.none()
-
-    def create(self, request, *args, **kwargs):
-        if not is_adoptante(request.user):
-            raise PermissionDenied(
-                "Solo el adoptante puede subir evidencias."
-            )
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        if not is_adoptante(request.user):
-            raise PermissionDenied(
-                "Solo el adoptante puede modificar evidencias."
-            )
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        if not is_adoptante(request.user):
-            raise PermissionDenied(
-                "Solo el adoptante puede modificar evidencias."
-            )
-        return super().partial_update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not is_adoptante(request.user):
-            raise PermissionDenied(
-                "Solo el adoptante puede eliminar evidencias."
-            )
-        return super().destroy(request, *args, **kwargs)
+            result = enviar_notificaciones_seguimiento()
+        except OperationalError:
+            return Response({'detail': 'Servicio temporalmente no disponible.'},
+                            status=503, headers={'Cache-Control': 'no-store'})
+        return Response(result, status=503 if result['fallidos'] else 200,
+                        headers={'Cache-Control': 'no-store'})

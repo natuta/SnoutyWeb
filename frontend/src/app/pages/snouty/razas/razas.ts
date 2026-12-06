@@ -1,15 +1,24 @@
-import { Component, OnInit } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  OnInit,
+  ViewChild,
+  inject
+} from '@angular/core';
+
 import { CommonModule } from '@angular/common';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+
 import {
   FormBuilder,
-  FormGroup,
   ReactiveFormsModule,
-  Validators,
-  AbstractControl,
+  Validators
 } from '@angular/forms';
 
-import { TableModule } from 'primeng/table';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { forkJoin, finalize } from 'rxjs';
+
+import { Table, TableModule } from 'primeng/table';
 import { ButtonModule } from 'primeng/button';
 import { InputTextModule } from 'primeng/inputtext';
 import { DialogModule } from 'primeng/dialog';
@@ -18,37 +27,39 @@ import { ToastModule } from 'primeng/toast';
 import { TagModule } from 'primeng/tag';
 import { TooltipModule } from 'primeng/tooltip';
 import { ProgressSpinnerModule } from 'primeng/progressspinner';
-import { RippleModule } from 'primeng/ripple';
-
 import { MessageService } from 'primeng/api';
 
-import { Especie, Raza } from '../snouty.models';
+import type { Especie } from '../../../models/snouty.models';
+
+type RazaApi = { id: number; especie_id: number; nombre: string };
 import { AuthService } from '../../auth/services/auth.service';
+import { environment } from '../../../../environments/environment';
 
 @Component({
   selector: 'app-snouty-razas',
   standalone: true,
+
   imports: [
     CommonModule,
     ReactiveFormsModule,
-
     TableModule,
     ButtonModule,
     InputTextModule,
     DialogModule,
     SelectModule,
-
     ToastModule,
     TagModule,
     TooltipModule,
-    ProgressSpinnerModule,
-    RippleModule,
+    ProgressSpinnerModule
   ],
+
   providers: [MessageService],
+
   templateUrl: './razas.html',
+
   styles: [
     `
-      .snouty-bg{
+      .snouty-bg {
         min-height: calc(100vh - 2rem);
         padding: 2rem 1rem;
         position: relative;
@@ -57,431 +68,749 @@ import { AuthService } from '../../auth/services/auth.service';
         border-radius: 18px;
       }
 
-      .snouty-bg::before{
-        content:'';
-        position:absolute;
-        inset:0;
-        background-image: url('/assets/layout/images/snouty-bg.jpg');
-        background-size: cover;
-        background-position: center;
-        opacity: .10;
-        pointer-events:none;
+      .snouty-bg::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(135deg, rgba(16,185,129,.08), rgba(59,130,246,.06));
+        pointer-events: none;
       }
 
-      .snouty-content{
-        position:relative;
-        z-index:1;
-        display:flex;
-        justify-content:center;
+      .snouty-content {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        justify-content: center;
       }
 
-      .glass-card{
-        width:min(1100px, 100%);
-        background:#ffffff !important;
-        border:1px solid #eef2f7 !important;
-        border-radius:18px !important;
+      .glass-card {
+        width: min(1100px, 100%);
+        background: #ffffff !important;
+        border: 1px solid #eef2f7 !important;
+        border-radius: 18px !important;
         box-shadow: 0 14px 40px rgba(16,24,40,.10) !important;
         padding: 1.1rem !important;
       }
 
-      .header-row{
-        display:flex;
-        align-items:flex-start;
-        justify-content:space-between;
-        gap:1rem;
+      .header-row {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 1rem;
         margin-bottom: .75rem;
       }
 
-      .title-block h2{
-        margin:0;
+      .title-block h2 {
+        margin: 0;
         font-weight: 800;
-        letter-spacing:.2px;
-        color:#111827;
+        letter-spacing: .2px;
+        color: #111827;
         font-size: 1.25rem;
       }
 
-      .title-block small{
-        display:block;
-        margin-top:.25rem;
-        color:#6b7280;
-        font-size:.92rem;
+      .title-block small {
+        display: block;
+        margin-top: .25rem;
+        color: #6b7280;
+        font-size: .92rem;
       }
 
-      .search-row{
-        display:flex;
-        gap:.75rem;
-        flex-wrap:wrap;
-        align-items:center;
-        margin:.5rem 0 1rem;
+      .search-row {
+        display: flex;
+        gap: .75rem;
+        flex-wrap: wrap;
+        align-items: center;
+        margin: .5rem 0 1rem;
       }
 
-      .muted{
-        color:#6b7280;
+      .muted {
+        color: #6b7280;
       }
 
-      .help-error{
-        color:#b42318;
-        font-weight:600;
+      .help-error {
+        color: #b42318;
+        font-weight: 600;
       }
 
-      /* ===== TABLA BLANCA (sin transparencias) ===== */
+      .error-box {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: .75rem;
+        padding: .75rem;
+        margin-bottom: 1rem;
+        border-radius: 12px;
+        background: #fdecec;
+        color: #7a1f1f;
+      }
+
+      .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+      }
+
       :host ::ng-deep .snouty-table .p-datatable,
       :host ::ng-deep .snouty-table .p-datatable-wrapper,
-      :host ::ng-deep .snouty-table .p-datatable-table{
-        background:#ffffff !important;
+      :host ::ng-deep .snouty-table .p-datatable-table,
+      :host ::ng-deep .snouty-table .p-datatable-header {
+        background: #ffffff !important;
       }
 
-      :host ::ng-deep .snouty-table .p-datatable-header{
-        background:#ffffff !important;
-        border:0 !important;
+      :host ::ng-deep .snouty-table .p-datatable-header {
+        border: 0 !important;
       }
 
-      :host ::ng-deep .snouty-table .p-datatable-thead > tr > th{
-        background:#ffffff !important;
-        color:#374151 !important;
-        font-weight:800 !important;
-        border:0 !important;
-        border-bottom:1px solid #eef2f7 !important;
-        padding:.95rem .9rem !important;
+      :host ::ng-deep .snouty-table .p-datatable-thead > tr > th {
+        background: #ffffff !important;
+        color: #374151 !important;
+        font-weight: 800 !important;
+        border: 0 !important;
+        border-bottom: 1px solid #eef2f7 !important;
+        padding: .95rem .9rem !important;
       }
 
-      :host ::ng-deep .snouty-table .p-datatable-tbody > tr{
-        background:#ffffff !important;
+      :host ::ng-deep .snouty-table .p-datatable-tbody > tr {
+        background: #ffffff !important;
       }
 
-      :host ::ng-deep .snouty-table .p-datatable-tbody > tr > td{
-        background:#ffffff !important;
-        color:#111827 !important;
-        border:0 !important;
-        border-bottom:1px solid #f1f5f9 !important;
-        padding:.9rem .9rem !important;
+      :host ::ng-deep .snouty-table .p-datatable-tbody > tr > td {
+        background: #ffffff !important;
+        color: #111827 !important;
+        border: 0 !important;
+        border-bottom: 1px solid #f1f5f9 !important;
+        padding: .9rem !important;
       }
 
       :host ::ng-deep .snouty-table .p-datatable-tbody > tr:hover,
-      :host ::ng-deep .snouty-table .p-datatable-tbody > tr:hover > td{
-        background:#fafafa !important;
+      :host ::ng-deep .snouty-table .p-datatable-tbody > tr:hover > td {
+        background: #fafafa !important;
       }
 
-      :host ::ng-deep .snouty-table .p-paginator{
-        background:#ffffff !important;
-        border:0 !important;
+      :host ::ng-deep .snouty-table .p-paginator {
+        background: #ffffff !important;
+        border: 0 !important;
         padding-top: 1rem !important;
-        justify-content:center !important;
+        justify-content: center !important;
       }
 
-      :host ::ng-deep .snouty-table .p-paginator .p-paginator-page.p-highlight{
-        background:#efe7ff !important;
-        color:#6d28d9 !important;
-        border:0 !important;
-        border-radius:999px !important;
+      :host ::ng-deep .snouty-table .p-paginator .p-paginator-page.p-highlight {
+        background: #efe7ff !important;
+        color: #6d28d9 !important;
+        border: 0 !important;
+        border-radius: 999px !important;
       }
 
-      /* ===== DIALOG BLANCO (sin glass) ===== */
       :host ::ng-deep .white-dialog .p-dialog-header,
       :host ::ng-deep .white-dialog .p-dialog-content,
-      :host ::ng-deep .white-dialog .p-dialog-footer{
-        background:#ffffff !important;
-        color:#111827 !important;
-        border:0 !important;
+      :host ::ng-deep .white-dialog .p-dialog-footer {
+        background: #ffffff !important;
+        color: #111827 !important;
+        border: 0 !important;
       }
 
-      :host ::ng-deep .white-dialog .p-dialog-header{
-        border-bottom:1px solid #eef2f7 !important;
+      :host ::ng-deep .white-dialog .p-dialog-header {
+        border-bottom: 1px solid #eef2f7 !important;
       }
 
-      :host ::ng-deep .white-dialog .p-dialog-footer{
-        border-top:1px solid #eef2f7 !important;
+      :host ::ng-deep .white-dialog .p-dialog-footer {
+        border-top: 1px solid #eef2f7 !important;
       }
 
-      :host ::ng-deep input.p-inputtext{
-        background:#ffffff !important;
+      :host ::ng-deep input.p-inputtext {
+        background: #ffffff !important;
       }
 
-      :host ::ng-deep .snouty-select.p-select{
-        width:100%;
-        background:#ffffff !important;
-        border-radius:12px;
+      :host ::ng-deep .snouty-select.p-select {
+        width: 100%;
+        background: #ffffff !important;
+        border-radius: 12px;
       }
 
-      :host ::ng-deep .snouty-select-panel{
-        z-index: 999999 !important;
-        min-width: 260px;
+      .dialog-grid {
+        display: grid;
+        gap: 1rem;
       }
 
-      .dialog-grid{
-        display:grid;
-        gap:1rem;
+      .field-col {
+        display: flex;
+        flex-direction: column;
+        gap: .35rem;
       }
 
-      .field-col{
-        display:flex;
-        flex-direction:column;
-        gap:.35rem;
+      .field-col label {
+        font-weight: 800;
+        color: #111827;
       }
 
-      .field-col label{
-        font-weight:800;
-        color:#111827;
+      .center {
+        text-align: center;
       }
 
-      .center{
-        text-align:center;
+      .spinner-row {
+        display: grid;
+        place-items: center;
+        padding: 1.25rem 0;
       }
 
-      .spinner-row{
-        display:grid;
-        place-items:center;
-        padding:1.25rem 0;
+      .actions-right {
+        display: flex;
+        justify-content: flex-end;
+        gap: .5rem;
       }
 
-      .actions-right{
-        display:flex;
-        justify-content:flex-end;
-        gap:.5rem;
+      .row-actions {
+        display: flex;
+        justify-content: center;
+        gap: .35rem;
       }
-    `,
-  ],
+    `
+  ]
 })
 export class SnoutyRazasPage implements OnInit {
+
+  @ViewChild('table') table?: Table;
+
+  private readonly http = inject(HttpClient);
+  private readonly fb = inject(FormBuilder);
+  private readonly authService = inject(AuthService);
+  private readonly msg = inject(MessageService);
+  private readonly destroyRef = inject(DestroyRef);
+
+  private readonly baseRazas =
+    `${environment.apiUrl.replace(/\/+$/, '')}/razas/`;
+
+  private readonly baseEspecies =
+    `${environment.apiUrl.replace(/\/+$/, '')}/especies/`;
+
+  readonly MAX_NOMBRE = 100;
+
   especies: Especie[] = [];
-  razas: Raza[] = [];
+  razas: RazaApi[] = [];
 
-  form: FormGroup;
-
-  isAdmin = false;
-  dialogVisible = false;
-  confirmVisible = false;
-
-  razaToDelete: Raza | null = null;
-  deleteError = '';
-
-  loadingEspecies = false;
-  loadingRazas = false;
+  loading = false;
   saving = false;
   deleting = false;
 
-private baseRazas = 'https://snoutyweb.onrender.com/api/razas/';
-private baseEspecies = 'https://snoutyweb.onrender.com/api/especies/';
+  dialogVisible = false;
+  confirmVisible = false;
 
-  constructor(
-    private http: HttpClient,
-    private fb: FormBuilder,
-    private authService: AuthService,
-    private msg: MessageService
-  ) {
-    this.form = this.fb.group({
-      especie_id: [null, [Validators.required]],
-      nombre: [
-        '',
-        [
-          Validators.required,
-          Validators.minLength(2),
-          Validators.maxLength(80),
-          Validators.pattern(/^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 .'-]+$/),
-          this.noSoloEspaciosValidator,
-        ],
-      ],
-    });
+  editingId: number | null = null;
+  razaToDelete: RazaApi | null = null;
+
+  loadError = '';
+  formError = '';
+  deleteError = '';
+
+  readonly form = this.fb.group({
+    especie: this.fb.control<number | null>(
+      null,
+      Validators.required
+    ),
+
+    nombre: this.fb.nonNullable.control(
+      '',
+      [
+        Validators.required,
+        Validators.maxLength(this.MAX_NOMBRE),
+        Validators.pattern(/\S/)
+      ]
+    )
+  });
+
+  get isAdmin(): boolean {
+    return this.authService.hasRole(['ADMIN']);
   }
 
-  ngOnInit(): void {
-    this.isAdmin = this.authService.hasRole(['ADMIN']);
-    this.loadEspecies();
-    this.loadRazas();
-  }
-
-  private noSoloEspaciosValidator(control: AbstractControl) {
-    const v = String(control.value ?? '');
-    if (!v) return null;
-    return v.trim().length === 0 ? { onlySpaces: true } : null;
+  get busy(): boolean {
+    return this.loading || this.saving || this.deleting;
   }
 
   get f() {
     return this.form.controls;
   }
 
+  ngOnInit(): void {
+    this.loadData();
+  }
+
+  loadData(): void {
+
+    if (!this.isAdmin) {
+      this.especies = [];
+      this.razas = [];
+      return;
+    }
+
+    if (this.busy) return;
+
+    this.loading = true;
+    this.loadError = '';
+
+    forkJoin({
+      especies: this.http.get<Especie[]>(this.baseEspecies),
+      razas: this.http.get<RazaApi[]>(this.baseRazas)
+    })
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        finalize(() => {
+          this.loading = false;
+        })
+      )
+      .subscribe({
+        next: ({ especies, razas }) => {
+
+          if (!this.isAdmin) {
+            this.especies = [];
+            this.razas = [];
+            return;
+          }
+
+          if (
+            !Array.isArray(especies) ||
+            !Array.isArray(razas)
+          ) {
+            this.especies = [];
+            this.razas = [];
+
+            this.loadError =
+              'La API devolvió un formato inesperado.';
+
+            return;
+          }
+
+          this.especies = especies;
+          this.razas = razas;
+        },
+
+        error: (err: HttpErrorResponse) => {
+
+          this.especies = [];
+          this.razas = [];
+
+          this.loadError = this.httpError(
+            err,
+            'No se pudieron cargar las especies y razas.'
+          );
+
+          this.toast('error', 'Error', this.loadError);
+        }
+      });
+  }
+
+  applyGlobalFilter(event: Event): void {
+
+    const target = event.target;
+
+    if (target instanceof HTMLInputElement) {
+      this.table?.filterGlobal(
+        target.value.trim(),
+        'contains'
+      );
+    }
+  }
+
   nombreEspecie(id: number): string {
-    const e = this.especies.find((x) => x.id === id);
-    return e ? e.nombre : `#${id}`;
+
+    return this.especies.find(
+      especie => especie.id === id
+    )?.nombre ?? `Especie #${id}`;
   }
 
-  loadEspecies() {
-    this.loadingEspecies = true;
-    this.http.get<Especie[]>(this.baseEspecies).subscribe({
-      next: (data) => (this.especies = data ?? []),
-      error: (err) => {
-        console.error('Error cargando especies', err);
-        this.msg.add({
-          severity: 'error',
-          summary: 'Error',
-          detail: 'No se pudieron cargar las especies.',
-        });
-      },
-      complete: () => (this.loadingEspecies = false),
+  openNew(): void {
+
+    if (
+      !this.isAdmin ||
+      this.busy ||
+      this.dialogVisible ||
+      this.confirmVisible ||
+      this.loadError ||
+      !this.especies.length
+    ) {
+      return;
+    }
+
+    this.editingId = null;
+    this.formError = '';
+
+    this.form.reset({
+      especie: null,
+      nombre: ''
     });
-  }
-
-  loadRazas() {
-    this.loadingRazas = true;
-    this.http.get<Raza[]>(this.baseRazas).subscribe({
-      next: (data) => (this.razas = data ?? []),
-      error: (err) => {
-        console.error('Error cargando razas', err);
-        this.msg.add({
-          severity: 'error',
-          summary: 'Error',
-          detail: 'No se pudieron cargar las razas.',
-        });
-      },
-      complete: () => (this.loadingRazas = false),
-    });
-  }
-
-  openNew() {
-    if (!this.isAdmin) return;
-
-    this.form.reset({ especie_id: null, nombre: '' });
-    this.form.markAsPristine();
-    this.form.markAsUntouched();
 
     this.dialogVisible = true;
   }
 
-  closeDialog() {
-    this.dialogVisible = false;
-  }
+  edit(row: RazaApi): void {
 
-  save() {
-    if (!this.isAdmin) return;
-
-    this.form.markAllAsTouched();
-    if (this.form.invalid) {
-      this.msg.add({
-        severity: 'warn',
-        summary: 'Revisa el formulario',
-        detail: 'Completa los campos correctamente antes de guardar.',
-      });
+    if (
+      !this.isAdmin ||
+      this.busy ||
+      this.dialogVisible ||
+      this.confirmVisible ||
+      !this.validId(row.id)
+    ) {
       return;
     }
 
-    const especieId = this.form.value['especie_id'];
-    const nombre = String(this.form.value['nombre'] ?? '').trim();
-
-    const yaExiste = this.razas.some(
-      (r) =>
-        Number(r.especie_id) === Number(especieId) &&
-        String(r.nombre ?? '').trim().toLowerCase() === nombre.toLowerCase()
+    const registro = this.razas.find(
+      raza => raza.id === row.id
     );
 
-    if (yaExiste) {
-      this.msg.add({
-        severity: 'error',
-        summary: 'Duplicado',
-        detail: 'Ya existe una raza con ese nombre para la especie seleccionada.',
-      });
+    if (!registro) return;
+
+    if (
+      !this.especies.some(
+        especie => especie.id === registro.especie_id
+      )
+    ) {
+      this.toast(
+        'warn',
+        'Atención',
+        'La especie asociada no está disponible.'
+      );
+
       return;
     }
 
-    const payload: Raza = { especie_id: especieId, nombre };
+    this.editingId = registro.id;
+    this.formError = '';
 
-    this.saving = true;
-    this.http.post<Raza>(this.baseRazas, payload).subscribe({
-      next: () => {
-        this.dialogVisible = false;
-        this.msg.add({
-          severity: 'success',
-          summary: 'Guardado',
-          detail: 'La raza se registró correctamente.',
-        });
-        this.loadRazas();
-      },
-      error: (err: HttpErrorResponse) => {
-        console.error('Error creando raza', err);
+    this.form.reset({
+      especie: registro.especie_id,
+      nombre: registro.nombre
+    });
 
-        let detail = 'Ocurrió un error al guardar la raza.';
-        if (err.status === 400) detail = 'Datos inválidos. Verifica los campos.';
-        if (err.status === 401 || err.status === 403)
-          detail = 'No tienes permisos para realizar esta acción.';
+    this.dialogVisible = true;
+  }
 
-        this.msg.add({
-          severity: 'error',
-          summary: 'No se pudo guardar',
-          detail,
-        });
-      },
-      complete: () => (this.saving = false),
+  closeDialog(): void {
+
+    if (this.saving) return;
+
+    this.dialogVisible = false;
+    this.editingId = null;
+    this.formError = '';
+
+    this.form.reset({
+      especie: null,
+      nombre: ''
     });
   }
 
-  openDeleteConfirm(row: Raza) {
-    if (!this.isAdmin) return;
-    if (!row?.id) return;
+  save(): void {
 
-    this.razaToDelete = row;
+    if (
+      !this.isAdmin ||
+      this.busy ||
+      !this.dialogVisible
+    ) {
+      return;
+    }
+
+    this.formError = '';
+
+    const nombre = this.f.nombre.value
+      .trim()
+      .replace(/\s+/g, ' ');
+
+    this.f.nombre.setValue(nombre);
+    this.form.markAllAsTouched();
+
+    if (this.form.invalid) {
+      this.formError =
+        'Completa correctamente los campos obligatorios.';
+
+      return;
+    }
+
+    const especie = this.f.especie.value;
+
+    if (
+      especie === null ||
+      !this.validId(especie) ||
+      !this.especies.some(e => e.id === especie)
+    ) {
+      this.formError = 'Selecciona una especie válida.';
+      return;
+    }
+
+    const id = this.editingId;
+
+    if (
+      id !== null &&
+      (
+        !this.validId(id) ||
+        !this.razas.some(raza => raza.id === id)
+      )
+    ) {
+      this.formError =
+        'La raza seleccionada no está disponible.';
+
+      return;
+    }
+
+    const payload: Pick<RazaApi, 'especie_id' | 'nombre'> = {
+      especie_id: especie,
+      nombre
+    };
+
+    const nombreNormalizado = nombre.toLocaleLowerCase();
+
+    const existe = this.razas.some(raza =>
+      raza.id !== id &&
+      raza.especie_id === especie &&
+      raza.nombre.trim().toLocaleLowerCase() === nombreNormalizado
+    );
+
+    if (existe) {
+
+      this.formError =
+        'Ya existe una raza con ese nombre para esta especie.';
+
+      return;
+    }
+
+    this.saving = true;
+    this.form.disable({ emitEvent: false });
+
+    const request$ = id === null
+      ? this.http.post<RazaApi>(this.baseRazas, payload)
+      : this.http.patch<RazaApi>(
+          `${this.baseRazas}${id}/`,
+          payload
+        );
+
+    request$
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        finalize(() => {
+          this.saving = false;
+          this.form.enable({ emitEvent: false });
+        })
+      )
+      .subscribe({
+        next: () => {
+
+          this.dialogVisible = false;
+          this.editingId = null;
+
+          this.form.reset({
+            especie: null,
+            nombre: ''
+          });
+
+          this.toast(
+            'success',
+            id === null ? 'Registrada' : 'Actualizada',
+            id === null
+              ? 'La raza se registró correctamente.'
+              : 'La raza se actualizó correctamente.'
+          );
+
+          this.saving = false;
+          this.loadData();
+        },
+
+        error: (err: HttpErrorResponse) => {
+
+          this.formError = this.httpError(
+            err,
+            err.status === 400 || err.status === 409
+              ? 'Verifica los datos y que la raza no esté duplicada.'
+              : 'No se pudo guardar la raza.'
+          );
+
+          this.toast(
+            'error',
+            'Error',
+            this.formError
+          );
+        }
+      });
+  }
+
+  openDeleteConfirm(row: RazaApi): void {
+
+    if (
+      !this.isAdmin ||
+      this.busy ||
+      this.dialogVisible ||
+      this.confirmVisible ||
+      !this.validId(row.id)
+    ) {
+      return;
+    }
+
+    const registro = this.razas.find(
+      raza => raza.id === row.id
+    );
+
+    if (!registro) return;
+
+    this.razaToDelete = registro;
     this.deleteError = '';
     this.confirmVisible = true;
   }
 
-  cancelDelete() {
+  cancelDelete(): void {
+
+    if (this.deleting) return;
+
     this.confirmVisible = false;
     this.razaToDelete = null;
     this.deleteError = '';
   }
 
-  confirmDelete() {
-    if (!this.isAdmin) return;
-    if (!this.razaToDelete?.id) return;
+  confirmDelete(): void {
+
+    const id = this.razaToDelete?.id;
+
+    if (
+      !this.isAdmin ||
+      this.busy ||
+      !this.confirmVisible ||
+      id === undefined ||
+      !this.validId(id) ||
+      !this.razas.some(raza => raza.id === id)
+    ) {
+      return;
+    }
 
     this.deleting = true;
-    this.http.delete(`${this.baseRazas}${this.razaToDelete.id}/`).subscribe({
-      next: () => {
-        const nombre = this.razaToDelete?.nombre ?? '';
-        this.confirmVisible = false;
-        this.razaToDelete = null;
-        this.deleteError = '';
+    this.deleteError = '';
 
-        this.msg.add({
-          severity: 'success',
-          summary: 'Eliminado',
-          detail: `Se eliminó la raza "${nombre}".`,
-        });
+    this.http
+      .delete<void>(`${this.baseRazas}${id}/`)
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        finalize(() => {
+          this.deleting = false;
+        })
+      )
+      .subscribe({
+        next: () => {
 
-        this.loadRazas();
-      },
-      error: (err: HttpErrorResponse) => {
-        console.error('Error eliminando raza', err);
+          this.confirmVisible = false;
+          this.razaToDelete = null;
 
-        this.deleteError =
-          err.status === 500
-            ? 'No se puede eliminar esta raza porque está siendo utilizada en otros registros.'
-            : 'Ocurrió un error al eliminar la raza.';
+          this.toast(
+            'success',
+            'Eliminada',
+            'La raza fue eliminada correctamente.'
+          );
 
-        this.msg.add({
-          severity: 'error',
-          summary: 'No se pudo eliminar',
-          detail: this.deleteError,
-        });
-      },
-      complete: () => (this.deleting = false),
-    });
+          this.deleting = false;
+          this.loadData();
+        },
+
+        error: (err: HttpErrorResponse) => {
+
+          this.deleteError = this.httpError(
+            err,
+            err.status === 400 || err.status === 409
+              ? 'No se pudo eliminar la raza. Puede tener registros asociados.'
+              : 'No se pudo eliminar la raza.'
+          );
+
+          this.toast(
+            'error',
+            'Error',
+            this.deleteError
+          );
+        }
+      });
   }
 
   especieError(): string {
-    const c = this.f['especie_id'];
-    if (!c.touched) return '';
-    if (c.hasError('required')) return 'La especie es obligatoria.';
+
+    if (this.f.especie.hasError('required')) {
+      return 'La especie es obligatoria.';
+    }
+
     return 'Selecciona una especie válida.';
   }
 
   nombreError(): string {
-    const c = this.f['nombre'];
-    if (!c.touched) return '';
-    if (c.hasError('required')) return 'El nombre de la raza es obligatorio.';
-    if (c.hasError('onlySpaces')) return 'No se permite solo espacios.';
-    if (c.hasError('minlength')) return 'Debe tener al menos 2 caracteres.';
-    if (c.hasError('maxlength')) return 'Máximo 80 caracteres.';
-    if (c.hasError('pattern'))
-      return 'Solo letras/números y caracteres válidos (espacio, punto, guion, apóstrofe).';
+
+    const control = this.f.nombre;
+
+    if (
+      control.hasError('required') ||
+      control.hasError('pattern')
+    ) {
+      return 'El nombre es obligatorio.';
+    }
+
+    if (control.hasError('maxlength')) {
+      return `Máximo ${this.MAX_NOMBRE} caracteres.`;
+    }
+
     return 'Nombre inválido.';
+  }
+
+  private validId(id: unknown): id is number {
+
+    return typeof id === 'number' &&
+      Number.isSafeInteger(id) &&
+      id > 0;
+  }
+
+  private httpError(
+    error: HttpErrorResponse,
+    fallback: string
+  ): string {
+
+    switch (error.status) {
+
+      case 0:
+        return 'No se pudo conectar con el servidor.';
+
+      case 401:
+        return 'Tu sesión ha expirado. Inicia sesión nuevamente.';
+
+      case 403:
+        return 'No tienes autorización para esta operación.';
+
+      case 400: {
+        const body: unknown = error.error;
+        if (body && typeof body === 'object' && !Array.isArray(body)) {
+          const fields = body as Record<string, unknown>;
+          for (const key of ['especie_id', 'nombre', 'non_field_errors', 'detail']) {
+            const value = fields[key];
+            const message = Array.isArray(value) ? value[0] : value;
+            if (typeof message === 'string' && message.trim()) {
+              return message.slice(0, 300);
+            }
+          }
+        }
+        return fallback;
+      }
+
+      case 404:
+        return 'El registro solicitado no está disponible.';
+
+      case 429:
+        return 'Demasiadas solicitudes. Intenta nuevamente más tarde.';
+
+      default:
+        return error.status >= 500
+          ? 'Ocurrió un error interno en el servidor.'
+          : fallback;
+    }
+  }
+
+  private toast(
+    severity: 'success' | 'warn' | 'error' | 'info',
+    summary: string,
+    detail: string
+  ): void {
+
+    this.msg.add({
+      severity,
+      summary,
+      detail,
+      life: 3500
+    });
   }
 }
